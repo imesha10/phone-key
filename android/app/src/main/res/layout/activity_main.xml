@@ -1,0 +1,626 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootContainer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <!-- Full-screen atmospheric studio backdrop (edge-to-edge) -->
+    <com.phonekey.app.ui.StudioBackdropView
+        android:id="@+id/studioBackdrop"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Inset-aware main column (handles status bar, nav bar, and IME resize cleanly) -->
+    <LinearLayout
+        android:id="@+id/contentInsetsHost"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <!-- ================================================================ -->
+        <!-- COMPACT STUDIO TOP BAR                                           -->
+        <!-- ================================================================ -->
+        <LinearLayout
+            android:id="@+id/studioTopBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingTop="8dp"
+            android:paddingBottom="6dp">
+
+            <!-- Connection Status Pill (USB / Wi-Fi / Searching / PIN Error + Caps dot) -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/cardStatusPill"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:clickable="true"
+                android:focusable="true"
+                app:cardCornerRadius="18dp"
+                app:cardElevation="0dp"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
+
+                    <ImageView
+                        android:id="@+id/ivStatusIcon"
+                        android:layout_width="15dp"
+                        android:layout_height="15dp"
+                        android:contentDescription="@null"
+                        android:src="@drawable/ic_wifi" />
+
+                    <TextView
+                        android:id="@+id/tvStatusText"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="@string/status_searching"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <!-- Live Windows Caps Lock Badge -->
+                    <TextView
+                        android:id="@+id/tvTopCapsBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:paddingHorizontal="5dp"
+                        android:paddingVertical="1dp"
+                        android:text="@string/caps_badge"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Instant Mode Switcher: Chat | Keyboard -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/cardModeSwitcher"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                app:cardCornerRadius="18dp"
+                app:cardElevation="0dp"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="2.5dp">
+
+                    <TextView
+                        android:id="@+id/btnModeChat"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="11dp"
+                        android:text="@string/mode_chat"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeKeyboard"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="11dp"
+                        android:text="@string/mode_keyboard"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Settings Gear Button -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/btnSettings"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:clickable="true"
+                android:contentDescription="@string/cd_settings"
+                android:focusable="true"
+                app:cardCornerRadius="18dp"
+                app:cardElevation="0dp"
+                app:strokeWidth="1dp">
+
+                <ImageView
+                    android:id="@+id/ivSettingsIcon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_settings" />
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
+
+        <!-- ================================================================ -->
+        <!-- MODE 1: CHAT & TEXT-EDITING MODE (Companion to Handy!)           -->
+        <!-- ================================================================ -->
+        <LinearLayout
+            android:id="@+id/layoutChatMode"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <!-- Sub-mode Strip: Compose | Live + Context Controls -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="3dp">
+
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardChatSubMode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    app:cardCornerRadius="15dp"
+                    app:cardElevation="0dp"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:padding="2dp">
+
+                        <TextView
+                            android:id="@+id/btnSubCompose"
+                            android:layout_width="wrap_content"
+                            android:layout_height="match_parent"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:paddingHorizontal="12dp"
+                            android:text="@string/submode_compose"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnSubLive"
+                            android:layout_width="wrap_content"
+                            android:layout_height="match_parent"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:paddingHorizontal="12dp"
+                            android:text="@string/submode_live"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <!-- Compose History Clear Button -->
+                <TextView
+                    android:id="@+id/btnClearHistory"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="@string/action_clear"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <!-- Live Streaming Badge & Clear Buffer -->
+                <LinearLayout
+                    android:id="@+id/layoutLiveHeaderActions"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <View
+                        android:id="@+id/viewLiveDot"
+                        android:layout_width="8dp"
+                        android:layout_height="8dp"
+                        android:background="@drawable/bg_status_dot" />
+
+                    <TextView
+                        android:id="@+id/tvLiveBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="5dp"
+                        android:text="@string/live_streaming_badge"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnClearLiveBuffer"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
+                        android:layout_marginStart="8dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="@string/action_clear_buffer"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- COMPOSE SUB-MODE WORKSPACE -->
+            <LinearLayout
+                android:id="@+id/layoutComposeArea"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <!-- Recent-Sent History Strip (scrollable chips of last 8 messages) -->
+                <ScrollView
+                    android:id="@+id/scrollHistory"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:fillViewport="true"
+                    android:overScrollMode="never"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="4dp">
+
+                    <FrameLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content">
+
+                        <TextView
+                            android:id="@+id/tvHistoryEmpty"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:gravity="center"
+                            android:lineSpacingMultiplier="1.25"
+                            android:padding="12dp"
+                            android:text="@string/history_empty_hint"
+                            android:textSize="12.5sp" />
+
+                        <com.google.android.material.chip.ChipGroup
+                            android:id="@+id/chipGroupHistory"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            app:chipSpacingHorizontal="6dp"
+                            app:chipSpacingVertical="6dp" />
+                    </FrameLayout>
+                </ScrollView>
+
+                <!-- Compose Input Bar + Enter Toggle + Send Button -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="bottom"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="6dp">
+
+                    <com.google.android.material.card.MaterialCardView
+                        android:id="@+id/cardComposeBox"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        app:cardCornerRadius="16dp"
+                        app:cardElevation="0dp"
+                        app:strokeWidth="1dp">
+
+                        <EditText
+                            android:id="@+id/etComposeInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:background="@android:color/transparent"
+                            android:gravity="top|start"
+                            android:hint="@string/compose_hint"
+                            android:importantForAutofill="no"
+                            android:inputType="textMultiLine|textCapSentences|textAutoCorrect"
+                            android:maxLines="4"
+                            android:minHeight="44dp"
+                            android:paddingHorizontal="12dp"
+                            android:paddingVertical="10dp"
+                            android:textSize="15sp" />
+                    </com.google.android.material.card.MaterialCardView>
+
+                    <!-- Compact Send+Enter Toggle Pill -->
+                    <com.google.android.material.card.MaterialCardView
+                        android:id="@+id/cardEnterToggle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginStart="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        app:cardCornerRadius="14dp"
+                        app:cardElevation="0dp"
+                        app:strokeWidth="1dp">
+
+                        <TextView
+                            android:id="@+id/tvEnterToggle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="match_parent"
+                            android:gravity="center"
+                            android:paddingHorizontal="9dp"
+                            android:text="@string/enter_toggle_off"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+                    </com.google.android.material.card.MaterialCardView>
+
+                    <!-- Prominent Thumb-Ergonomic Send Button -->
+                    <com.google.android.material.card.MaterialCardView
+                        android:id="@+id/cardSendButton"
+                        android:layout_width="48dp"
+                        android:layout_height="44dp"
+                        android:layout_marginStart="6dp"
+                        android:clickable="true"
+                        android:contentDescription="@string/cd_send"
+                        android:focusable="true"
+                        app:cardCornerRadius="14dp"
+                        app:cardElevation="0dp"
+                        app:strokeWidth="0dp">
+
+                        <ImageView
+                            android:id="@+id/ivSendIcon"
+                            android:layout_width="21dp"
+                            android:layout_height="21dp"
+                            android:layout_gravity="center"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_send" />
+                    </com.google.android.material.card.MaterialCardView>
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- LIVE SUB-MODE WORKSPACE -->
+            <LinearLayout
+                android:id="@+id/layoutLiveArea"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:paddingHorizontal="10dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="6dp"
+                android:visibility="gone">
+
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardLiveBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    app:cardCornerRadius="16dp"
+                    app:cardElevation="0dp"
+                    app:strokeWidth="1.2dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:orientation="vertical"
+                        android:padding="10dp">
+
+                        <TextView
+                            android:id="@+id/tvLiveCaption"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/live_helper_caption"
+                            android:textSize="11sp" />
+
+                        <EditText
+                            android:id="@+id/etLiveInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="0dp"
+                            android:layout_marginTop="6dp"
+                            android:layout_weight="1"
+                            android:background="@android:color/transparent"
+                            android:gravity="top|start"
+                            android:hint="@string/live_hint"
+                            android:importantForAutofill="no"
+                            android:inputType="textMultiLine|textCapSentences|textAutoCorrect"
+                            android:textSize="16sp" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+            </LinearLayout>
+
+            <!-- ============================================================ -->
+            <!-- ALWAYS-VISIBLE COMPANION PUNCTUATION & EDITING DECK          -->
+            <!-- Sits cleanly right above the phone soft keyboard!            -->
+            <!-- ============================================================ -->
+            <LinearLayout
+                android:id="@+id/layoutCompanionDeck"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingHorizontal="6dp"
+                android:paddingTop="2dp"
+                android:paddingBottom="6dp">
+
+                <!-- Row 1: Punctuation & Neovim Quick Row -->
+                <HorizontalScrollView
+                    android:layout_width="match_parent"
+                    android:layout_height="34dp"
+                    android:overScrollMode="never"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:id="@+id/containerPunctRow"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+
+                <!-- Row 2: Word-Editing Row (Esc, Undo, Del Word, ⌫ Word, ⌫) -->
+                <LinearLayout
+                    android:id="@+id/rowWordEditing"
+                    android:layout_width="match_parent"
+                    android:layout_height="36dp"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal" />
+
+                <!-- Row 3: Precision Cursor Strip (◀ Word, ◀, ▼, ▲, ▶, Word ▶) -->
+                <LinearLayout
+                    android:id="@+id/rowCursorStrip"
+                    android:layout_width="match_parent"
+                    android:layout_height="36dp"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal" />
+
+                <!-- Row 4: Thumb Cursor Scrubber -->
+                <com.phonekey.app.ui.CursorScrubberView
+                    android:id="@+id/cursorScrubber"
+                    android:layout_width="match_parent"
+                    android:layout_height="34dp"
+                    android:layout_marginTop="5dp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ================================================================ -->
+        <!-- MODE 2: FULL PORTRAIT WINDOWS KEYBOARD (Galaxy S23 Ergonomics)   -->
+        <!-- ================================================================ -->
+        <LinearLayout
+            android:id="@+id/layoutKeyboardMode"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:paddingBottom="6dp"
+            android:visibility="gone">
+
+            <!-- Live Telemetry Bar -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/cardTelemetryBar"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginHorizontal="8dp"
+                android:layout_marginTop="4dp"
+                app:cardCornerRadius="12dp"
+                app:cardElevation="0dp"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
+
+                    <TextView
+                        android:id="@+id/tvTelemetryMods"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="@string/telemetry_ready"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <View
+                        android:layout_width="0dp"
+                        android:layout_height="1dp"
+                        android:layout_weight="1" />
+
+                    <TextView
+                        android:id="@+id/tvTelemetryLastAction"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:ellipsize="end"
+                        android:fontFamily="monospace"
+                        android:maxLines="1"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/tvTelemetryCaps"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:paddingHorizontal="5dp"
+                        android:paddingVertical="1dp"
+                        android:text="@string/caps_badge"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btnReleaseAll"
+                        android:layout_width="wrap_content"
+                        android:layout_height="24dp"
+                        android:layout_marginStart="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="7dp"
+                        android:text="@string/action_reset_keys"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Flexible spacer anchoring the keyboard into the natural thumb zone -->
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <!-- Top Function & Neovim Layer Strip (toggles Nav/Vim <-> F1-F12 via Fn) -->
+            <LinearLayout
+                android:id="@+id/layoutFunctionStrip"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingHorizontal="4dp"
+                android:paddingBottom="5dp">
+
+                <LinearLayout
+                    android:id="@+id/rowFnStripTop"
+                    android:layout_width="match_parent"
+                    android:layout_height="34dp"
+                    android:orientation="horizontal" />
+
+                <LinearLayout
+                    android:id="@+id/rowFnStripBottom"
+                    android:layout_width="match_parent"
+                    android:layout_height="34dp"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal" />
+            </LinearLayout>
+
+            <!-- Smart 3-State Modifier Row (Ctrl, Shift, Alt, Win, Fn, Smart/Hold) -->
+            <LinearLayout
+                android:id="@+id/rowModifiers"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:orientation="horizontal"
+                android:paddingHorizontal="4dp"
+                android:paddingBottom="2dp" />
+
+            <!-- Full 5-Row Portrait Windows Keyboard (Multi-Touch Canvas) -->
+            <com.phonekey.app.ui.WindowsKeyboardView
+                android:id="@+id/windowsKeyboardView"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

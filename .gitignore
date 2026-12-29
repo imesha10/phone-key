@@ -1,0 +1,52 @@
+# Rust (windows/)
+/target/
+windows/target/
+**/*.rs.bk
+
+# Android / Gradle (android/)
+*.iml
+.gradle/
+**/.gradle/
+local.properties
+android/local.properties
+.idea/
+**/.idea/
+/build/
+android/build/
+android/app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Release staging & binaries
+*.exe
+dist/
+out/
+
+# Signing keys & secrets (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+*.pem
+.env
+.env.*
+local-secrets/
+secrets/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+*.log
+*.tmp
+.vscode/
