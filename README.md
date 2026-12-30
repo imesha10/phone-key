@@ -11,8 +11,9 @@ Type, edit, fix dictated words, run Neovim `:w` macros, or drive full Windows sh
 - 🔌 **Zero Windows Drivers:** Single standalone Rust Windows system-tray executable (`phone-key-windows.exe`) using native Win32 `SendInput` — no virtual HID drivers, no admin install, no console window flashes.
 - ⚡ **USB Priority + Auto LAN Wi-Fi Failover:** Connects automatically over USB (`127.0.0.1:55133` via silent `adb reverse`) when plugged in, or auto-discovers your PC over LAN (`UDP 55134` → `TCP 55133`, `TCP_NODELAY`) with seamless live USB ↔ Wi-Fi upgrading.
 - 🎙️ **Side-by-Side with Phone Mic for Handy:** Dedicated ports (`55133` / `55134`, magic `PHONE_KEY_V1`) never collide with Phone Mic (`55123` / `55124`), so you can dictate with Handy and touch-up text, punctuation, or Neovim commands from your phone at the exact same time.
-- 🛡️ **Stuck-Key Safety Guarantee:** Active held keys are strictly tracked on Windows and immediately auto-released on `release_all`, app background/pause, socket drop, or dead-peer timeout (`3.5 s`).
-- 🔒 **Optional LAN PIN:** Leave blank for instant zero-config home LAN pairing, or set a PIN in `%APPDATA%\PhoneKey\config.json` and in the Android Settings sheet.
+- 🛡️ **Stuck-Key Safety Guarantee:** Active held keys are strictly tracked on Windows and immediately auto-released on `release_all`, app background/pause, socket drop, or dead-peer timeout (`3.5 s` while a key is held).
+- 🔒 **Encrypted & Paired:** Everything between phone and PC is encrypted with TLS 1.3, over Wi-Fi and USB. Only phones you paired by comparing a 6-digit code on both screens can control the PC, and the phone only talks to PCs you paired it with.
+- 🔋 **Easy on the Battery:** No polling while idle, growing pauses between searches, and the screen and Wi-Fi radio are only kept awake while you are actually typing.
 - 🎨 **Material 3 Dynamic Color Studio UI:** Native Kotlin Android 12+ (`minSdk 31`, `targetSdk 35`) crafted for comfortable one-handed portrait ergonomics (tuned for Samsung Galaxy S23 and modern phones) with an in-app GitHub Releases updater.
 
 ---
@@ -21,24 +22,24 @@ Type, edit, fix dictated words, run Neovim `:w` macros, or drive full Windows sh
 
 ```text
 phone-key/
-├── PROTOCOL.md                     # Byte-for-byte PHONE_KEY_V1 wire protocol specification
+├── PROTOCOL.md                     # Byte-for-byte wire protocol specification (version 2)
 ├── README.md                       # You are here
 ├── .github/workflows/release.yml   # Dual-platform CI + strictly incremental GitHub Releases
 ├── windows/                        # Standalone Rust Windows system-tray receiver (Win32 SendInput)
 └── android/                        # Native Kotlin Material 3 Android client (com.phonekey.app)
 ```
 
-### Transport Flow (`PHONE_KEY_V1`)
+### Transport Flow
 
 ```text
   [Android Phone]                                       [Windows PC Tray App]
-   ├── USB Priority: 127.0.0.1:55133 ◀── adb reverse ──▶ 0.0.0.0:55133 (TCP, TCP_NODELAY)
+   ├── USB Priority: 127.0.0.1:55133 ◀── adb reverse ──▶ 0.0.0.0:55133 (TLS 1.3 over TCP)
    └── Wi-Fi LAN:    UDP broadcast  ──────────────────▶ 0.0.0.0:55134 (UDP Discovery)
                      <pc_ip>:55133  ◀── unicast offer ─  (auto-upgrades via switch_to_usb)
 ```
 
 - **Framing:** Big-endian 5-byte binary header `[frame_type: u8][payload_len: u32 BE][payload]` (hard `65536`-byte cap).
-- **Liveness:** Bidirectional `PING`/`PONG` every `1000 ms` with a `3500 ms` dead-peer timeout.
+- **Liveness:** The phone sends a `PING` every second while you type or hold a key, and every 5 seconds otherwise. The PC gives up on a silent phone after `3.5 s` if a key is held, after `12 s` if not.
 - **Lock-Key Sync:** Windows pushes live `Caps Lock`, `Num Lock`, and `Scroll Lock` states to the phone on connect and whenever toggled.
 
 See [PROTOCOL.md](PROTOCOL.md) for the complete wire format, canonical key ID table, Unicode `SendInput` rules, and macro definitions.
@@ -76,16 +77,24 @@ Hides the Android soft IME and gives your thumbs a dedicated full Windows layout
 
 ### 🪟 Windows (Zero Drivers)
 1. Download `phone-key-windows-v<VERSION>.exe` from [GitHub Releases](https://github.com/imesha10/phone-key/releases/latest).
-2. Double-click to run — **Phone Key** lives silently in your Windows system tray (right-click the keyboard tray icon for status, local IP copy, **Start with Windows**, **Open Config Folder**, **Release Stuck Keys**, and **Check for Updates**).
-3. *(Optional)* To require a PIN, open `%APPDATA%\PhoneKey\config.json`, set `"pin": "1234"`, and restart the tray app.
-4. *(Optional for USB priority)* Have Android Platform Tools (`adb.exe`) installed in `PATH` or `%LOCALAPPDATA%\Android\Sdk\platform-tools\` and enable **USB Debugging** on your phone. Without `adb.exe`, Phone Key works seamlessly over Wi-Fi.
-5. *(Firewall note)* If Windows Defender Firewall prompts on first launch, allow Private networks so UDP `55134` / TCP `55133` LAN discovery works over Wi-Fi.
+2. Double-click to run — **Phone Key** lives silently in your Windows system tray (right-click the keyboard tray icon for status, local IP copy, **Pair a New Phone…**, **Forget Paired Phones**, **Start with Windows**, **Open Config Folder**, **Release Stuck Keys**, and **Check for Updates**).
+3. *(Optional for USB priority)* Have Android Platform Tools (`adb.exe`) installed in `PATH` or `%LOCALAPPDATA%\Android\Sdk\platform-tools\` and enable **USB Debugging** on your phone. Without `adb.exe`, Phone Key works seamlessly over Wi-Fi.
+4. *(Firewall note)* If Windows Defender Firewall prompts on first launch, allow Private networks so UDP `55134` / TCP `55133` LAN discovery works over Wi-Fi.
 
 ### 🤖 Android (Android 12+)
 1. Download the signed `phone-key-android-v<VERSION>.apk` from [GitHub Releases](https://github.com/imesha10/phone-key/releases/latest).
 2. Install on any Android 12+ (`API 31+`) device.
-3. Open **Phone Key** — it connects automatically over USB or discovers your PC over Wi-Fi.
+3. Pair it with your PC once (see below). From then on it connects automatically over USB or Wi-Fi.
 4. Future releases can be checked and installed straight over the existing app from **Settings → Check for App Updates**.
+
+### 🔗 Pairing (once per phone)
+1. On the PC, right-click the tray icon and choose **Pair a New Phone…**. The PC accepts one attempt within the next 2 minutes.
+2. On the phone, tap **Pair with PC** (at the top of the app, or in Settings).
+3. Both screens show a 6-digit code. If they are the same, confirm on both. If they differ, cancel: somebody may be interfering with your network.
+
+To revoke access, choose **Forget Paired Phones** on the PC. The PC keeps its identity and the list of paired phones in `%APPDATA%\PhoneKey\` (`identity.json`, `paired-phones.json`). Keep `identity.json` private; if you delete it, all phones have to be paired again.
+
+> **Updating from version 1.x:** Update the phone and the PC together, because old and new versions cannot talk to each other. Then pair once. The former PIN setting no longer exists.
 
 ---
 

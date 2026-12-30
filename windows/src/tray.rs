@@ -3,15 +3,25 @@ use crate::adb::AdbReverseHelper;
 #[cfg(windows)]
 use crate::autostart;
 #[cfg(windows)]
-use crate::config::{config_dir, config_file_path, ConfigStore};
+use crate::config::{
+    config_dir, config_file_path, identity_file_path, load_or_create_at, paired_devices_file_path,
+};
 #[cfg(windows)]
 use crate::icon::{create_tray_hicon, TrayIconState};
+#[cfg(windows)]
+use crate::identity::Identity;
 #[cfg(windows)]
 use crate::injector::Win32InputBackend;
 #[cfg(windows)]
 use crate::logging;
 #[cfg(windows)]
-use crate::server::{detect_local_ip, ConnectionStatus, PhoneKeyServer, ServerOptions};
+use crate::pairing::PairedDevices;
+#[cfg(windows)]
+use crate::protocol::PAIRING_WINDOW_MS;
+#[cfg(windows)]
+use crate::server::{
+    detect_local_ip, Access, ConnectionStatus, PairPrompt, PhoneKeyServer, ServerOptions,
+};
 
 #[cfg(windows)]
 pub const RELEASES_LATEST_URL: &str = "https://github.com/imesha10/phone-key/releases/latest";
@@ -29,6 +39,7 @@ mod win32_tray {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
         POINT, WPARAM,
@@ -41,13 +52,16 @@ mod win32_tray {
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-        NIM_MODIFY, NOTIFYICONDATAW,
+        NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, MessageBoxW, PostMessageW,
+        PostQuitMessage,
         RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
-        TranslateMessage, CW_USEDEFAULT, HICON, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+        TranslateMessage, CW_USEDEFAULT, HICON, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
+        MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+        MB_YESNO, MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
         MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
         WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL,
         WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
@@ -68,6 +82,8 @@ mod win32_tray {
     const MENU_ID_RELEASE_KEYS: usize = 1005;
     const MENU_ID_CHECK_UPDATES: usize = 1006;
     const MENU_ID_QUIT: usize = 1007;
+    const MENU_ID_PAIR: usize = 1008;
+    const MENU_ID_FORGET_PHONES: usize = 1009;
 
     struct TrayAppState {
         hwnd: HWND,
@@ -82,6 +98,39 @@ mod win32_tray {
 
     thread_local! {
         static APP_STATE: RefCell<Option<TrayAppState>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` with the tray state, if there is one.
+    ///
+    /// `f` must not call anything that lets Windows deliver messages (menus, message boxes, tray
+    /// icon updates, destroying the window): `wnd_proc` would then run while the state is borrowed.
+    /// If that ever happens anyway, the nested call sees `None` instead of crashing the app.
+    fn with_state<R>(f: impl FnOnce(&mut TrayAppState) -> R) -> Option<R> {
+        APP_STATE.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+    }
+
+    /// Shows a message box on top of other windows and returns the pressed button.
+    fn message_box(text: &str, style: MESSAGEBOX_STYLE) -> i32 {
+        let text = to_wide_null(text);
+        let title = to_wide_null("Phone Key");
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                style | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        }
+    }
+
+    /// Asks the person at the PC to compare codes. "No" is the default button on purpose.
+    fn confirm_pairing(prompt: &PairPrompt) -> bool {
+        let (left, right) = prompt.code.split_at(3);
+        let text = format!(
+            "\"{}\" wants to control this PC's keyboard.\n\n        {} {}\n\nDoes your phone show exactly this code?\n\nChoose No if you did not start this.",
+            prompt.device_name, left, right
+        );
+        message_box(&text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -161,17 +210,11 @@ mod win32_tray {
         nid
     }
 
-    fn add_tray_icon(state: &TrayAppState) {
-        let nid = build_notify_data(state);
-        unsafe {
-            Shell_NotifyIconW(NIM_ADD, &nid);
-        }
-    }
-
-    fn update_tray_icon(state: &TrayAppState) {
-        let nid = build_notify_data(state);
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+    fn publish_tray_icon(message: NOTIFY_ICON_MESSAGE) {
+        if let Some(nid) = with_state(|state| build_notify_data(state)) {
+            unsafe {
+                Shell_NotifyIconW(message, &nid);
+            }
         }
     }
 
@@ -185,14 +228,27 @@ mod win32_tray {
         }
     }
 
-    fn show_context_menu(state: &mut TrayAppState) {
-        let status = state.server.status();
+    fn show_context_menu(hwnd: HWND) {
         let ip = detect_local_ip();
-        state.last_local_ip = ip.clone();
-        let port = state.server.tcp_addr().port();
+        let Some((status, port, paired)) = with_state(|state| {
+            state.last_local_ip = ip.clone();
+            (
+                state.server.status(),
+                state.server.tcp_addr().port(),
+                state.server.paired_device_count(),
+            )
+        }) else {
+            return;
+        };
 
-        let status_line = to_wide_null(&status.menu_status_line());
+        let status_text = match status {
+            ConnectionStatus::Waiting { .. } if paired == 0 => "Status: No phone paired yet".to_string(),
+            other => other.menu_status_line(),
+        };
+        let status_line = to_wide_null(&status_text);
         let ip_line = to_wide_null(&format!("IP: {}:{}  (Click to Copy)", ip, port));
+        let pair_line = to_wide_null("Pair a New Phone...");
+        let forget_line = to_wide_null(&format!("Forget Paired Phones ({})", paired));
         let autostart_line = to_wide_null("Start with Windows");
         let config_line = to_wide_null("Open Config Folder");
         let release_line = to_wide_null("Release Stuck Keys");
@@ -204,6 +260,7 @@ mod win32_tray {
         } else {
             MF_STRING | MF_UNCHECKED
         };
+        let forget_flag = if paired == 0 { MF_STRING | MF_GRAYED } else { MF_STRING };
 
         unsafe {
             let hmenu = CreatePopupMenu();
@@ -214,6 +271,9 @@ mod win32_tray {
             AppendMenuW(hmenu, MF_STRING | MF_GRAYED, MENU_ID_STATUS, status_line.as_ptr());
             AppendMenuW(hmenu, MF_STRING, MENU_ID_COPY_IP, ip_line.as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            AppendMenuW(hmenu, MF_STRING, MENU_ID_PAIR, pair_line.as_ptr());
+            AppendMenuW(hmenu, forget_flag, MENU_ID_FORGET_PHONES, forget_line.as_ptr());
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
             AppendMenuW(hmenu, autostart_flag, MENU_ID_AUTOSTART, autostart_line.as_ptr());
             AppendMenuW(hmenu, MF_STRING, MENU_ID_OPEN_CONFIG, config_line.as_ptr());
             AppendMenuW(hmenu, MF_STRING, MENU_ID_RELEASE_KEYS, release_line.as_ptr());
@@ -223,31 +283,55 @@ mod win32_tray {
 
             let mut pt: POINT = zeroed();
             GetCursorPos(&mut pt);
-            SetForegroundWindow(state.hwnd);
+            SetForegroundWindow(hwnd);
             TrackPopupMenu(
                 hmenu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
                 pt.x,
                 pt.y,
                 0,
-                state.hwnd,
+                hwnd,
                 null(),
             );
-            PostMessageW(state.hwnd, WM_NULL, 0, 0);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(hmenu);
         }
     }
 
-    fn handle_menu_command(state: &mut TrayAppState, cmd_id: usize) {
+    fn handle_menu_command(hwnd: HWND, cmd_id: usize) {
         match cmd_id {
             MENU_ID_COPY_IP => {
-                let ip = if state.last_local_ip.is_empty() {
-                    detect_local_ip()
-                } else {
-                    state.last_local_ip.clone()
-                };
-                copy_text_to_clipboard(state.hwnd, &ip);
+                let ip = with_state(|state| state.last_local_ip.clone())
+                    .filter(|ip| !ip.is_empty())
+                    .unwrap_or_else(detect_local_ip);
+                copy_text_to_clipboard(hwnd, &ip);
                 logging::info(format!("Copied local IP {} to clipboard", ip));
+            }
+            MENU_ID_PAIR => {
+                with_state(|state| {
+                    state
+                        .server
+                        .open_pairing(Duration::from_millis(PAIRING_WINDOW_MS))
+                });
+                message_box(
+                    "Ready to pair for the next 2 minutes.\n\nOn your phone, open Phone Key > Settings and tap \"Pair with PC\". Both screens will then show a 6-digit code to compare.",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            MENU_ID_FORGET_PHONES => {
+                let answer = message_box(
+                    "Remove all paired phones?\n\nThey can no longer control this PC until you pair them again.",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                );
+                if answer == IDYES {
+                    if let Some(Err(e)) = with_state(|state| state.server.forget_all_devices()) {
+                        logging::error(format!("Failed to remove paired phones: {}", e));
+                        message_box(
+                            &format!("The paired phones could not be removed.\n\n{}", e),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
             }
             MENU_ID_AUTOSTART => {
                 let next = !autostart::is_autostart_enabled();
@@ -260,21 +344,38 @@ mod win32_tray {
             MENU_ID_OPEN_CONFIG => {
                 let dir = config_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                shell_open(state.hwnd, &dir.to_string_lossy());
+                shell_open(hwnd, &dir.to_string_lossy());
             }
             MENU_ID_RELEASE_KEYS => {
-                let count = state.server.release_all_keys();
+                let count = with_state(|state| state.server.release_all_keys()).unwrap_or(0);
                 logging::info(format!("Manual Release Stuck Keys released {} key(s)", count));
             }
             MENU_ID_CHECK_UPDATES => {
-                shell_open(state.hwnd, RELEASES_LATEST_URL);
+                shell_open(hwnd, RELEASES_LATEST_URL);
             }
-            MENU_ID_QUIT => {
+            MENU_ID_QUIT => unsafe {
+                DestroyWindow(hwnd);
+            },
+            _ => {}
+        }
+    }
+
+    /// Takes the state out first, so nothing is borrowed while the threads shut down.
+    fn shut_down_app(hwnd: HWND) {
+        let Some(mut state) = APP_STATE.with(|cell| cell.borrow_mut().take()) else {
+            return;
+        };
+        remove_tray_icon(hwnd);
+        if let Some(mut adb) = state.adb_helper.take() {
+            adb.stop();
+        }
+        state.server.shutdown();
+        for icon in [state.icon_waiting, state.icon_usb, state.icon_wifi] {
+            if !icon.is_null() {
                 unsafe {
-                    DestroyWindow(state.hwnd);
+                    DestroyIcon(icon);
                 }
             }
-            _ => {}
         }
     }
 
@@ -284,16 +385,11 @@ mod win32_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let mut handled_taskbar = false;
-        APP_STATE.with(|cell| {
-            if let Some(ref state) = *cell.borrow() {
-                if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                    add_tray_icon(state);
-                    handled_taskbar = true;
-                }
-            }
+        let is_taskbar_created = with_state(|state| {
+            state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg
         });
-        if handled_taskbar {
+        if is_taskbar_created == Some(true) {
+            publish_tray_icon(NIM_ADD);
             return 0;
         }
 
@@ -301,40 +397,23 @@ mod win32_tray {
             WM_APP_TRAY => {
                 let event = (lparam as u32) & 0xFFFF;
                 if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                    APP_STATE.with(|cell| {
-                        if let Some(ref mut state) = *cell.borrow_mut() {
-                            show_context_menu(state);
-                        }
-                    });
+                    show_context_menu(hwnd);
                 }
                 0
             }
             WM_APP_STATUS_CHANGED => {
-                APP_STATE.with(|cell| {
-                    if let Some(ref state) = *cell.borrow() {
-                        update_tray_icon(state);
-                    }
-                });
+                publish_tray_icon(NIM_MODIFY);
                 0
             }
             WM_COMMAND => {
-                let cmd_id = wparam & 0xFFFF;
-                APP_STATE.with(|cell| {
-                    if let Some(ref mut state) = *cell.borrow_mut() {
-                        handle_menu_command(state, cmd_id);
-                    }
-                });
+                handle_menu_command(hwnd, wparam & 0xFFFF);
                 0
             }
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => {
                 if wparam != 0 {
-                    APP_STATE.with(|cell| {
-                        if let Some(ref mut state) = *cell.borrow_mut() {
-                            state.server.release_all_keys();
-                            remove_tray_icon(hwnd);
-                        }
-                    });
+                    with_state(|state| state.server.release_all_keys());
+                    remove_tray_icon(hwnd);
                 }
                 0
             }
@@ -343,24 +422,7 @@ mod win32_tray {
                 0
             }
             WM_DESTROY => {
-                APP_STATE.with(|cell| {
-                    if let Some(mut state) = cell.borrow_mut().take() {
-                        remove_tray_icon(hwnd);
-                        if let Some(mut adb) = state.adb_helper.take() {
-                            adb.stop();
-                        }
-                        state.server.shutdown();
-                        if !state.icon_waiting.is_null() {
-                            DestroyIcon(state.icon_waiting);
-                        }
-                        if !state.icon_usb.is_null() {
-                            DestroyIcon(state.icon_usb);
-                        }
-                        if !state.icon_wifi.is_null() {
-                            DestroyIcon(state.icon_wifi);
-                        }
-                    }
-                });
+                shut_down_app(hwnd);
                 PostQuitMessage(0);
                 0
             }
@@ -383,9 +445,26 @@ mod win32_tray {
             return Ok(());
         }
 
-        // 2. Load config (auto-creates %APPDATA%\PhoneKey\config.json if missing)
-        let config_store = Arc::new(ConfigStore::from_disk(config_file_path()));
-        let cfg = config_store.current();
+        // 2. Load config (auto-creates %APPDATA%\PhoneKey\config.json if missing) and identity
+        let cfg = load_or_create_at(&config_file_path());
+        let identity = match Identity::load_or_create(&identity_file_path()) {
+            Ok(identity) => identity,
+            Err(e) => {
+                message_box(
+                    &format!("Phone Key cannot start because its identity file is not usable.\n\n{}", e),
+                    MB_OK | MB_ICONERROR,
+                );
+                unsafe {
+                    CloseHandle(mutex_handle);
+                }
+                return Err(format!("Failed to load identity: {}", e));
+            }
+        };
+        let access = Access {
+            identity,
+            devices: PairedDevices::load(paired_devices_file_path()),
+            confirm_pairing: Arc::new(confirm_pairing),
+        };
 
         // 3. Create hidden message-only tray window
         let hinstance = unsafe { GetModuleHandleW(null()) };
@@ -446,7 +525,7 @@ mod win32_tray {
         let options = ServerOptions::production(cfg.tcp_port, cfg.udp_port);
         let server = match PhoneKeyServer::start(
             options,
-            Arc::clone(&config_store),
+            access,
             Win32InputBackend::new(),
             on_status_change,
         ) {
@@ -486,11 +565,10 @@ mod win32_tray {
             last_local_ip: detect_local_ip(),
         };
 
-        add_tray_icon(&state);
-
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);
         });
+        publish_tray_icon(NIM_ADD);
 
         // 6. Standard Win32 message loop
         let mut msg: MSG = unsafe { zeroed() };
@@ -506,26 +584,7 @@ mod win32_tray {
         }
 
         // Cleanup if loop exited without WM_DESTROY
-        APP_STATE.with(|cell| {
-            if let Some(mut state) = cell.borrow_mut().take() {
-                remove_tray_icon(hwnd);
-                if let Some(mut adb) = state.adb_helper.take() {
-                    adb.stop();
-                }
-                state.server.shutdown();
-                unsafe {
-                    if !state.icon_waiting.is_null() {
-                        DestroyIcon(state.icon_waiting);
-                    }
-                    if !state.icon_usb.is_null() {
-                        DestroyIcon(state.icon_usb);
-                    }
-                    if !state.icon_wifi.is_null() {
-                        DestroyIcon(state.icon_wifi);
-                    }
-                }
-            }
-        });
+        shut_down_app(hwnd);
 
         unsafe {
             CloseHandle(mutex_handle);
