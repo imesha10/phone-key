@@ -25,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
@@ -33,6 +34,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.updatePadding
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -46,6 +48,10 @@ import com.phonekey.app.input.ModifierAction
 import com.phonekey.app.input.ModifierKey
 import com.phonekey.app.input.ModifierStateMachine
 import com.phonekey.app.input.ModifierVisualState
+import com.phonekey.app.net.ConnectionProblem
+import com.phonekey.app.net.PairingFailure
+import com.phonekey.app.net.PairingManager
+import com.phonekey.app.net.PairingState
 import com.phonekey.app.prefs.AppMode
 import com.phonekey.app.prefs.AppPrefs
 import com.phonekey.app.prefs.ChatSubMode
@@ -92,6 +98,10 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
 
     private val modifierStateMachine = ModifierStateMachine()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val screenAwakeCheck = Runnable { updateScreenAwake() }
+    private var screenKeptAwake = false
+    private var lastUserInputMs = 0L
+    private var pairingDialog: AlertDialog? = null
     private val modifierHoldRunnables = HashMap<ModifierKey, Runnable>()
 
     // Dynamic button views for instant theme refreshes
@@ -120,7 +130,6 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
         hardwareHoldMode = prefs.hardwareHoldMode
 
         applySystemBarAndImeInsets()
-        applyKeepScreenAwake(prefs.keepScreenAwake)
         setupTopBar()
         setupChatMode()
         setupCompanionDeck()
@@ -130,13 +139,18 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
         applyChatSubMode(currentChatSubMode, focusLive = false)
         refreshRecentHistoryChips()
         observeServiceState()
+        observePairing()
         requestNotificationPermissionIfNeeded()
     }
 
     override fun onStart() {
         super.onStart()
         PhoneKeyService.notifyAppForegrounded()
-        if (prefs.autoConnect && !userDisconnectedThisSession && !PhoneKeyService.uiState.value.isActive) {
+        noteUserInput()
+        // Without a paired PC there is nothing to connect to, so do not even start the service.
+        if (prefs.autoConnect && !userDisconnectedThisSession &&
+            !PhoneKeyService.uiState.value.isActive && prefs.pairedPcs.isNotEmpty()
+        ) {
             PhoneKeyService.sendAction(this, PhoneKeyService.ACTION_CONNECT)
         }
     }
@@ -152,6 +166,18 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
         if (!isChangingConfigurations) {
             PhoneKeyService.notifyAppBackgrounded()
         }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(screenAwakeCheck)
+        pairingDialog?.dismiss()
+        pairingDialog = null
+        super.onDestroy()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        noteUserInput()
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -181,12 +207,26 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
         }
     }
 
-    private fun applyKeepScreenAwake(enabled: Boolean) {
-        if (enabled) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    /** Also called for on-screen keyboard input, which does not count as touching the app. */
+    private fun noteUserInput() {
+        lastUserInputMs = SystemClock.elapsedRealtime()
+        if (!screenKeptAwake) updateScreenAwake()
+    }
+
+    /** Keeps the screen on only while connected and only for a while after the last input. */
+    private fun updateScreenAwake() {
+        mainHandler.removeCallbacks(screenAwakeCheck)
+        val remaining = lastUserInputMs + SCREEN_AWAKE_AFTER_INPUT_MS - SystemClock.elapsedRealtime()
+        val keepAwake = prefs.keepScreenAwake && lastServiceState.isConnected && remaining > 0L
+        if (keepAwake != screenKeptAwake) {
+            screenKeptAwake = keepAwake
+            if (keepAwake) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
         }
+        if (keepAwake) mainHandler.postDelayed(screenAwakeCheck, remaining)
     }
 
     // =========================================================================
@@ -197,7 +237,7 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
         binding.cardStatusPill.setOnClickListener {
             HapticHelper.performKeyTap(it, prefs.hapticStrength)
             when {
-                lastServiceState.isPinError -> openSettingsSheet()
+                needsPairing(lastServiceState) -> PairingManager.start(this)
                 lastServiceState.isConnected -> openSettingsSheet()
                 else -> {
                     userDisconnectedThisSession = false
@@ -301,12 +341,15 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
             sendComposeMessage()
         }
 
+        binding.etComposeInput.doAfterTextChanged { noteUserInput() }
+
         // Live streaming watcher using LiveTypingDiffEngine + sentinel character
         resetLiveInputBuffer()
         binding.etLiveInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
+                noteUserInput()
                 if (suppressLiveWatcher || currentMode != AppMode.CHAT || currentChatSubMode != ChatSubMode.LIVE) {
                     return
                 }
@@ -1005,9 +1048,78 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
                         refreshModifierVisuals()
                     }
                     renderConnectionAndLockState(state)
+                    updateScreenAwake()
                 }
             }
         }
+    }
+
+    private fun needsPairing(state: ServiceUiState): Boolean =
+        !state.isConnected &&
+            (state.problem == ConnectionProblem.NOT_PAIRED || prefs.pairedPcs.isEmpty())
+
+    // =========================================================================
+    // PAIRING
+    // =========================================================================
+
+    private fun observePairing() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                PairingManager.state.collect(::renderPairing)
+            }
+        }
+    }
+
+    private fun renderPairing(state: PairingState) {
+        pairingDialog?.dismiss()
+        pairingDialog = null
+        val dialog = MaterialAlertDialogBuilder(this).setCancelable(false)
+        when (state) {
+            PairingState.Idle -> return
+            PairingState.Searching -> dialog
+                .setTitle(R.string.pairing_title)
+                .setMessage(R.string.pairing_searching)
+                .setNegativeButton(R.string.action_cancel) { _, _ -> PairingManager.reset() }
+            is PairingState.Compare -> {
+                val code = "${state.code.take(3)} ${state.code.drop(3)}"
+                dialog
+                    .setTitle(code)
+                    .setNegativeButton(R.string.action_cancel) { _, _ -> PairingManager.reset() }
+                if (state.confirmedHere) {
+                    dialog.setMessage(getString(R.string.pairing_waiting_for_pc, state.hostName))
+                } else {
+                    dialog
+                        .setMessage(getString(R.string.pairing_compare, state.hostName))
+                        .setPositiveButton(R.string.pairing_codes_match) { _, _ -> PairingManager.confirm() }
+                }
+            }
+            is PairingState.Success -> {
+                PairingManager.reset()
+                renderConnectionAndLockState(lastServiceState)
+                Snackbar.make(
+                    binding.root,
+                    getString(R.string.pairing_success, state.hostName),
+                    Snackbar.LENGTH_LONG
+                ).show()
+                onReconnectRequested()
+                return
+            }
+            is PairingState.Failed -> dialog
+                .setTitle(R.string.pairing_failed_title)
+                .setMessage(
+                    when (state.reason) {
+                        PairingFailure.NO_PC_FOUND -> R.string.pairing_error_not_found
+                        PairingFailure.PC_NOT_ANSWERING -> R.string.pairing_error_not_answering
+                        PairingFailure.VERSION_MISMATCH -> R.string.pairing_error_version
+                        PairingFailure.WINDOW_CLOSED -> R.string.pairing_error_window_closed
+                        PairingFailure.DECLINED_ON_PC -> R.string.pairing_error_declined
+                        PairingFailure.FAILED -> R.string.pairing_error_failed
+                    }
+                )
+                .setPositiveButton(R.string.action_try_again) { _, _ -> PairingManager.start(this) }
+                .setNegativeButton(R.string.action_close) { _, _ -> PairingManager.reset() }
+        }
+        pairingDialog = dialog.show()
     }
 
     private fun renderConnectionAndLockState(state: ServiceUiState) {
@@ -1017,11 +1129,11 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
         val statusText: String
 
         when {
-            state.isPinError -> {
+            needsPairing(state) -> {
                 statusIconRes = R.drawable.ic_warning
                 statusBgColor = ContextCompat.getColor(this, R.color.status_error_bg)
                 statusFgColor = ContextCompat.getColor(this, R.color.status_error_fg)
-                statusText = getString(R.string.status_pin_error)
+                statusText = getString(R.string.status_pair_action)
             }
             state.status == ServiceConnectionStatus.CONNECTED_USB -> {
                 statusIconRes = R.drawable.ic_usb
@@ -1284,7 +1396,20 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
     }
 
     override fun onKeepScreenAwakeChanged(enabled: Boolean) {
-        applyKeepScreenAwake(enabled)
+        updateScreenAwake()
+    }
+
+    override fun onPairRequested() {
+        PairingManager.start(this)
+    }
+
+    override fun onForgetPcsRequested() {
+        prefs.forgetPairedPcs()
+        if (PhoneKeyService.uiState.value.isActive) {
+            PhoneKeyService.sendAction(this, PhoneKeyService.ACTION_DISCONNECT)
+        } else {
+            renderConnectionAndLockState(lastServiceState)
+        }
     }
 
     override fun onConnectToggleRequested() {
@@ -1339,6 +1464,7 @@ class MainActivity : AppCompatActivity(), SettingsBottomSheet.Host {
 
     companion object {
         private const val MODIFIER_HOLD_THRESHOLD_MS = 180L
+        private const val SCREEN_AWAKE_AFTER_INPUT_MS = 5 * 60_000L
 
         val NAV_VIM_TOP_SPECS: List<FunctionStripKey> = listOf(
             FunctionStripKey("Esc", canonicalKey = Protocol.Keys.ESCAPE),

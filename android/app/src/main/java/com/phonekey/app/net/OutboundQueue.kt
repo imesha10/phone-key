@@ -20,6 +20,10 @@ class OutboundQueue(
     private val lock = ReentrantLock()
     private val notEmpty = lock.newCondition()
     private val queue = ArrayDeque<OutboundFrame>(64)
+    private var finished = false
+
+    /** Set by [finish]. */
+    val isFinished: Boolean get() = lock.withLock { finished }
 
     fun enqueue(type: Byte, payload: ByteArray) {
         lock.withLock {
@@ -42,21 +46,16 @@ class OutboundQueue(
             if (queue.isNotEmpty()) {
                 return queue.removeFirst()
             }
-            if (timeoutMs <= 0L) return null
+            if (timeoutMs <= 0L || finished) return null
             notEmpty.await(timeoutMs, TimeUnit.MILLISECONDS)
             return if (queue.isNotEmpty()) queue.removeFirst() else null
         }
     }
 
-    fun wake() {
+    /** Ends all waiting: [takeNext] hands out what is left and then returns null immediately. */
+    fun finish() {
         lock.withLock {
-            notEmpty.signalAll()
-        }
-    }
-
-    fun clear() {
-        lock.withLock {
-            queue.clear()
+            finished = true
             notEmpty.signalAll()
         }
     }

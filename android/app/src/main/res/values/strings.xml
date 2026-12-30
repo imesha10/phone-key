@@ -12,7 +12,10 @@
     <!-- Status -->
     <string name="status_disconnected">Offline</string>
     <string name="status_searching">Searching…</string>
-    <string name="status_pin_error">PIN Error</string>
+    <string name="status_not_paired">Not paired</string>
+    <string name="status_pair_action">Pair with PC</string>
+    <string name="error_not_paired">This phone is not paired with the PC</string>
+    <string name="error_update_required">Update Phone Key on phone and PC</string>
     <string name="status_connected_usb_full">Connected via USB</string>
     <string name="status_connected_wifi_full">Connected via Wi-Fi</string>
     <string name="connected_pc_label">PC: %1$s</string>
@@ -63,8 +66,10 @@
     <string name="settings_section_ergonomics">Keyboard &amp; Chat Ergonomics</string>
     <string name="settings_section_updates">Updates</string>
     <string name="settings_auto_connect">Auto-connect when app opens</string>
-    <string name="settings_keep_awake">Keep screen awake while open</string>
-    <string name="settings_pin_hint">Pairing PIN (optional)</string>
+    <string name="settings_keep_awake">Keep screen awake while in use</string>
+    <string name="settings_save_recent">Save recent messages on this phone</string>
+    <string name="paired_none">Not paired with a PC yet</string>
+    <string name="paired_with">Paired with: %1$s</string>
     <string name="settings_manual_ip_hint">Manual PC IP (leave blank for auto-discovery)</string>
     <string name="settings_key_height">Key Height</string>
     <string name="key_height_compact">Compact</string>
@@ -99,4 +104,25 @@
     <string name="update_check_failed">Update check failed: %1$s</string>
     <string name="toast_released_all">Released all held keys on PC</string>
     <string name="toast_not_connected">Not connected to Windows PC yet</string>
+
+    <!-- Pairing -->
+    <string name="action_pair">Pair with PC</string>
+    <string name="action_forget">Forget</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_try_again">Try again</string>
+    <string name="pairing_title">Pair with PC</string>
+    <string name="pairing_searching">Looking for a PC that is ready to pair.\n\nOn the PC, right-click the Phone Key icon near the clock and choose “Pair a New Phone…”.</string>
+    <string name="pairing_compare">Does %1$s show exactly this code?\n\nIf the codes differ, or the PC shows none, tap Cancel: someone may be interfering with your network.</string>
+    <string name="pairing_codes_match">Codes match</string>
+    <string name="pairing_waiting_for_pc">Now confirm the code on %1$s as well.</string>
+    <string name="pairing_success">Paired with %1$s</string>
+    <string name="pairing_failed_title">Pairing did not work</string>
+    <string name="pairing_error_not_found">No PC was found.\n\nMake sure Phone Key is running on the PC and that both are on the same Wi-Fi, or connect them by USB. You can also enter the PC’s IP address in Settings.</string>
+    <string name="pairing_error_not_answering">The PC did not answer.\n\nMake sure the latest version of Phone Key is running on it.</string>
+    <string name="pairing_error_version">Phone Key on the PC has a different version.\n\nInstall the latest version on both the phone and the PC.</string>
+    <string name="pairing_error_window_closed">The PC is not ready to pair.\n\nOn the PC, right-click the Phone Key icon near the clock and choose “Pair a New Phone…”, then try again within 2 minutes.</string>
+    <string name="pairing_error_declined">The code was declined on the PC.</string>
+    <string name="pairing_error_failed">Pairing was interrupted or took too long.\n\nChoose “Pair a New Phone…” on the PC again before you retry.</string>
+    <string name="forget_title">Forget paired PCs?</string>
+    <string name="forget_message">This phone can no longer control them until you pair again.</string>
 </resources>

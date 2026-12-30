@@ -21,9 +21,11 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.phonekey.app.BuildConfig
 import com.phonekey.app.R
 import com.phonekey.app.databinding.BottomSheetSettingsBinding
+import com.phonekey.app.net.ConnectionProblem
 import com.phonekey.app.net.TransportManager
 import com.phonekey.app.prefs.AppMode
 import com.phonekey.app.prefs.AppPrefs
@@ -47,6 +49,8 @@ class SettingsBottomSheet : BottomSheetDialogFragment() {
         fun onKeepScreenAwakeChanged(enabled: Boolean)
         fun onConnectToggleRequested()
         fun onReconnectRequested()
+        fun onPairRequested()
+        fun onForgetPcsRequested()
         fun onCheckUpdatesRequested()
     }
 
@@ -100,8 +104,22 @@ class SettingsBottomSheet : BottomSheetDialogFragment() {
         binding.etSheetManualIp.setText(prefs.manualHostIp)
         binding.etSheetManualIp.addTextChangedListener(simpleWatcher { prefs.manualHostIp = it })
 
-        binding.etSheetPin.setText(prefs.pin)
-        binding.etSheetPin.addTextChangedListener(simpleWatcher { prefs.pin = it })
+        renderPairedPcs()
+        binding.btnSheetPair.setOnClickListener {
+            dismiss()
+            host?.onPairRequested()
+        }
+        binding.btnSheetForget.setOnClickListener {
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle(R.string.forget_title)
+                .setMessage(R.string.forget_message)
+                .setPositiveButton(R.string.action_forget) { _, _ ->
+                    host?.onForgetPcsRequested()
+                    if (_binding != null) renderPairedPcs()
+                }
+                .setNegativeButton(R.string.action_cancel, null)
+                .show()
+        }
 
         // USB Setup Helper shortcut
         binding.btnSheetUsbAction.setOnClickListener {
@@ -172,6 +190,11 @@ class SettingsBottomSheet : BottomSheetDialogFragment() {
             host?.onDefaultSendWithEnterChanged(isChecked)
         }
 
+        binding.switchSheetSaveRecent.isChecked = prefs.saveRecentMessages
+        binding.switchSheetSaveRecent.setOnCheckedChangeListener { _, isChecked ->
+            prefs.saveRecentMessages = isChecked
+        }
+
         val initialStartupBtn = when (prefs.defaultStartupMode) {
             AppMode.CHAT -> R.id.btnSheetStartupChat
             AppMode.KEYBOARD -> R.id.btnSheetStartupKeyboard
@@ -198,7 +221,7 @@ class SettingsBottomSheet : BottomSheetDialogFragment() {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 PhoneKeyService.uiState.collect { state ->
                     val statusText = when {
-                        state.isPinError -> getString(R.string.status_pin_error)
+                        state.problem == ConnectionProblem.NOT_PAIRED -> getString(R.string.status_not_paired)
                         state.status == ServiceConnectionStatus.CONNECTED_USB -> getString(R.string.status_connected_usb_full)
                         state.status == ServiceConnectionStatus.CONNECTED_WIFI -> getString(R.string.status_connected_wifi_full)
                         state.status == ServiceConnectionStatus.SEARCHING -> getString(R.string.status_searching)
@@ -223,6 +246,16 @@ class SettingsBottomSheet : BottomSheetDialogFragment() {
     override fun onResume() {
         super.onResume()
         refreshUsbCard()
+    }
+
+    private fun renderPairedPcs() {
+        val pcs = prefs.pairedPcs
+        binding.tvSheetPairedPcs.text = if (pcs.isEmpty()) {
+            getString(R.string.paired_none)
+        } else {
+            getString(R.string.paired_with, pcs.joinToString { it.hostName })
+        }
+        binding.btnSheetForget.isEnabled = pcs.isNotEmpty()
     }
 
     private fun refreshUsbCard() {

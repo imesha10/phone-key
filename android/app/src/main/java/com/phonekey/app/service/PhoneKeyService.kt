@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import com.phonekey.app.MainActivity
 import com.phonekey.app.PhoneKeyApp
 import com.phonekey.app.R
+import com.phonekey.app.net.ConnectionProblem
 import com.phonekey.app.net.ConnectionSnapshot
 import com.phonekey.app.net.ConnectionTransport
 import com.phonekey.app.net.TransportManager
@@ -43,8 +44,8 @@ data class ServiceUiState(
     val hostName: String = "",
     val deviceName: String = "",
     val lockState: Protocol.LockState = Protocol.LockState(),
-    val errorMessage: String? = null,
-    val isPinError: Boolean = false
+    val problem: ConnectionProblem? = null,
+    val errorMessage: String? = null
 ) {
     val isActive: Boolean
         get() = status != ServiceConnectionStatus.DISCONNECTED
@@ -54,7 +55,7 @@ data class ServiceUiState(
 }
 
 /**
- * Lightweight Foreground Service keeping the `PHONE_KEY_V1` TCP session alive
+ * Lightweight Foreground Service keeping the encrypted PC session alive
  * with a clean low-priority notification and guaranteed `release_all` cleanup.
  */
 class PhoneKeyService : Service() {
@@ -69,6 +70,9 @@ class PhoneKeyService : Service() {
     @Volatile
     private var isRunning = false
 
+    @Volatile
+    private var inputActive = false
+
     private val usbAttachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
@@ -80,7 +84,7 @@ class PhoneKeyService : Service() {
                 }
                 if (usbConnected && isRunning) {
                     Log.d(TAG, "USB attach detected; probing USB reverse tunnel")
-                    transportManager.triggerUsbUpgradeProbe()
+                    transportManager.switchToUsb()
                 }
             }
         }
@@ -99,7 +103,11 @@ class PhoneKeyService : Service() {
             onLockStateChanged = { lockState ->
                 _uiState.update { it.copy(lockState = lockState) }
             },
-            onStateChanged = { snapshot -> handleConnectionSnapshot(snapshot) }
+            onStateChanged = { snapshot -> handleConnectionSnapshot(snapshot) },
+            onInputActiveChanged = { active ->
+                inputActive = active
+                syncWifiLock()
+            }
         )
 
         registerUsbReceiver()
@@ -123,8 +131,8 @@ class PhoneKeyService : Service() {
                     _uiState.update {
                         it.copy(
                             status = ServiceConnectionStatus.SEARCHING,
-                            errorMessage = null,
-                            isPinError = false
+                            problem = null,
+                            errorMessage = null
                         )
                     }
                     updateNotification()
@@ -154,11 +162,11 @@ class PhoneKeyService : Service() {
 
     override fun onDestroy() {
         unregisterUsbReceiver()
-        releaseWifiLock()
         if (isRunning) {
             isRunning = false
             transportManager.stop()
         }
+        releaseWifiLock()
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -188,13 +196,14 @@ class PhoneKeyService : Service() {
             return
         }
         isRunning = true
+        inputActive = false
         cancelBackgroundStop()
         _uiState.update {
             it.copy(
                 status = ServiceConnectionStatus.SEARCHING,
                 hostName = "",
-                errorMessage = null,
-                isPinError = false
+                problem = null,
+                errorMessage = null
             )
         }
         syncWifiLock()
@@ -212,8 +221,8 @@ class PhoneKeyService : Service() {
                 status = ServiceConnectionStatus.DISCONNECTED,
                 hostName = "",
                 lockState = Protocol.LockState(),
-                errorMessage = null,
-                isPinError = false
+                problem = null,
+                errorMessage = null
             )
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -230,13 +239,18 @@ class PhoneKeyService : Service() {
             else -> ServiceConnectionStatus.SEARCHING
         }
 
+        if (!snapshot.connected) inputActive = false
         _uiState.update {
             it.copy(
                 status = nextStatus,
                 hostName = snapshot.hostName,
                 lockState = if (snapshot.connected) it.lockState else Protocol.LockState(),
-                errorMessage = snapshot.errorMessage,
-                isPinError = snapshot.isPinError
+                problem = snapshot.problem,
+                errorMessage = when (snapshot.problem) {
+                    ConnectionProblem.NOT_PAIRED -> getString(R.string.error_not_paired)
+                    ConnectionProblem.UPDATE_REQUIRED -> getString(R.string.error_update_required)
+                    null -> null
+                }
             )
         }
         syncWifiLock()
@@ -244,7 +258,11 @@ class PhoneKeyService : Service() {
     }
 
     private fun onAppForegrounded() {
-        mainHandler.post { cancelBackgroundStop() }
+        mainHandler.post {
+            cancelBackgroundStop()
+            // The user is back, so do not make them wait for the rest of a long search pause.
+            if (isRunning) transportManager.searchNow()
+        }
     }
 
     private fun onAppBackgrounded() {
@@ -288,11 +306,12 @@ class PhoneKeyService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val title = when (state.status) {
-            ServiceConnectionStatus.CONNECTED_USB -> getString(R.string.notif_connected_usb)
-            ServiceConnectionStatus.CONNECTED_WIFI -> getString(R.string.notif_connected_wifi)
-            ServiceConnectionStatus.SEARCHING -> getString(R.string.notif_searching)
-            ServiceConnectionStatus.DISCONNECTED -> getString(R.string.app_name)
+        val title = when {
+            state.problem != null -> getString(R.string.app_name)
+            state.status == ServiceConnectionStatus.CONNECTED_USB -> getString(R.string.notif_connected_usb)
+            state.status == ServiceConnectionStatus.CONNECTED_WIFI -> getString(R.string.notif_connected_wifi)
+            state.status == ServiceConnectionStatus.SEARCHING -> getString(R.string.notif_searching)
+            else -> getString(R.string.app_name)
         }
         val subtitle = when {
             state.errorMessage != null -> state.errorMessage
@@ -318,12 +337,14 @@ class PhoneKeyService : Service() {
         manager.notify(NOTIFICATION_ID, buildNotification(_uiState.value))
     }
 
+    /**
+     * Low-latency Wi-Fi stops the radio from sleeping, so it is only held while the user is
+     * actually typing over Wi-Fi, never while searching or idle. Called from several threads.
+     */
+    @Synchronized
     private fun syncWifiLock() {
-        val state = _uiState.value
-        val needLock = isRunning && (
-            state.status == ServiceConnectionStatus.CONNECTED_WIFI ||
-                state.status == ServiceConnectionStatus.SEARCHING
-        )
+        val needLock = isRunning && inputActive &&
+            _uiState.value.status == ServiceConnectionStatus.CONNECTED_WIFI
         if (needLock) {
             if (wifiLock == null) {
                 val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -342,6 +363,7 @@ class PhoneKeyService : Service() {
         }
     }
 
+    @Synchronized
     private fun releaseWifiLock() {
         try {
             if (wifiLock?.isHeld == true) {
