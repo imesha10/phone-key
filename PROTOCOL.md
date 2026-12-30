@@ -1,8 +1,10 @@
-# Phone Key Wire Protocol (`PHONE_KEY_V1`)
+# Phone Key Wire Protocol (Version 2)
 
 This specification defines the exact network and input protocol shared between the **Phone Key Windows** desktop receiver (`windows/`) and the **Phone Key Android** client (`android/`).
 
 Both implementations MUST conform byte-for-byte to this document.
+
+**Security model.** Version 2 replaces the unencrypted version 1. Every TCP connection is TLS 1.3. The phone recognises the PC by the fingerprint of its certificate, the PC recognises the phone by a random 256-bit token, and both are exchanged once, during pairing. There is no unencrypted fallback and no way to connect without pairing.
 
 ---
 
@@ -17,6 +19,10 @@ Both implementations MUST conform byte-for-byte to this document.
 
 ### Transport Rules
 
+- **TLS 1.3 only:** The phone starts a TLS 1.3 handshake immediately after connecting, over Wi-Fi and USB alike. The PC presents one long-lived self-signed certificate and MUST NOT offer session tickets. The phone MUST abort unless the SHA-256 of the DER certificate matches a paired PC (or it is pairing, see Section 4). Host names and certificate dates are not checked.
+- **Loopback is not trusted:** Any app on the phone can listen on `127.0.0.1:55133`, so USB connections are authenticated exactly like Wi-Fi ones.
+- **Version 1 phones:** If the first byte received is `0x01` (an unencrypted `HELLO`) instead of `0x16` (TLS), the PC replies with one unencrypted `HELLO_ACK` carrying `"error":"unsupported_version"` and closes. It MUST NOT act on anything else received this way.
+- **Unauthenticated connections:** At most `4` per address and `32` in total may be open. TLS handshake and first frame must complete within `5000 ms` altogether.
 - **`TCP_NODELAY`:** MUST be enabled immediately on both client and server TCP sockets upon connection.
 - **USB Priority:** When an Android device is attached via USB, the Windows receiver invokes `adb -s <serial> reverse tcp:55133 tcp:55133`. The Android client prioritizes connecting to `127.0.0.1:55133` with `"transport": "usb"`.
 - **Wi-Fi Fallback:** When USB is unavailable, the Android client discovers the PC via UDP `55134` (or uses a cached/manual IP address) and connects to `<pc_ip>:55133` with `"transport": "wifi"`.
@@ -43,22 +49,27 @@ Broadcast to `255.255.255.255:55134` and the active Wi-Fi interface subnet broad
 Unicast UDP reply to the sender's `(ip, port)`:
 
 ```json
-{"magic":"PHONE_KEY_V1","type":"offer","tcp_port":55133,"host_name":"<PC_HOSTNAME>","auth_required":false}
+{"magic":"PHONE_KEY_V1","type":"offer","tcp_port":55133,"host_name":"","auth_required":true,"version":2,"pc_id":"9ab4fee81e89ba07","pairing":false}
 ```
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `magic` | `string` | MUST be `"PHONE_KEY_V1"` |
+| `magic` | `string` | MUST be `"PHONE_KEY_V1"`. Unchanged so that old and new versions still find each other |
 | `type` | `string` | `"offer"` |
 | `tcp_port` | `integer` | TCP port listening for connections (`55133`) |
-| `host_name` | `string` | Windows PC hostname |
-| `auth_required` | `boolean` | `true` if a non-empty PIN is configured on the PC; `false` otherwise |
+| `host_name` | `string` | Windows PC hostname while `pairing` is `true`, otherwise `""` |
+| `auth_required` | `boolean` | Always `true`; only read by version 1 phones |
+| `version` | `integer` | Protocol version of the PC. Missing means version 1 |
+| `pc_id` | `string` | First 8 bytes of the certificate fingerprint as lowercase hex |
+| `pairing` | `boolean` | `true` while the PC accepts a new phone |
+
+Offers are not authenticated. They are hints about where to connect; only the certificate check decides whether a PC is genuine. After an offer leads to a failed connection the phone keeps evaluating further offers.
 
 ---
 
-## 3. TCP Binary Framing (Big-Endian / Network Byte Order)
+## 3. Binary Framing (Big-Endian / Network Byte Order)
 
-Every TCP message uses an exact 5-byte header followed immediately by `payload_len` payload bytes:
+Inside the TLS connection, every message uses an exact 5-byte header followed immediately by `payload_len` payload bytes:
 
 ```text
 +-----------------+----------------------+----------------------+
@@ -84,27 +95,65 @@ Every TCP message uses an exact 5-byte header followed immediately by `payload_l
 | `0x11` | `TEXT_INPUT` | Phone → PC | UTF-8 JSON Unicode text injection |
 | `0x12` | `MACRO` | Phone → PC | UTF-8 JSON deterministic macro trigger |
 | `0x13` | `LOCK_STATE` | PC → Phone | UTF-8 JSON Windows lock-key indicator state |
+| `0x20` | `PAIR_START` | Phone → PC | UTF-8 JSON pairing request |
+| `0x21` | `PAIR_CHALLENGE` | PC → Phone | UTF-8 JSON PC nonce, or refusal |
+| `0x22` | `PAIR_REVEAL` | Phone → PC | UTF-8 JSON phone nonce |
+| `0x23` | `PAIR_RESULT` | PC → Phone | UTF-8 JSON credentials, or refusal |
+| `0x24` | `PAIR_DONE` | Bidirectional | UTF-8 JSON confirmation |
 
 *(Frame type `0x03` is intentionally unassigned to remain cleanly aligned with `HANDY_PHONE_MIC_V1`.)*
 
 ---
 
-## 4. Handshake, Liveness & Control Frames
+## 4. Pairing, Handshake, Liveness & Control Frames
+
+### Pairing (`0x20`–`0x24`)
+
+Pairing uses its own TLS connection, on which the phone accepts any certificate. What protects it is that a person compares a 6-digit code on both screens. All binary values are lowercase hex.
+
+```text
+Phone                                                     PC
+  |  PAIR_START     {version, device_name, commit}  ----->  |  window open? close it.
+  |  <-----  PAIR_CHALLENGE  {ok, error, host_name, nonce}  |
+  |  PAIR_REVEAL    {nonce}                         ----->  |  commit matches?
+  |        both screens show the code, both people confirm  |
+  |  <-----  PAIR_RESULT     {ok, error, device_id, token}  |
+  |  PAIR_DONE      {ok}                            ----->  |  store phone
+  |  <-----  PAIR_DONE       {ok}                           |
+  |  store PC                                               |
+```
+
+- `phone_nonce` and `pc_nonce` are 32 random bytes each.
+- `commit = SHA-256("PHONE_KEY_V2 commit" || phone_nonce)`
+- `code = first 8 bytes of SHA-256("PHONE_KEY_V2 code" || fingerprint || phone_nonce || pc_nonce)`, read as big-endian `u64`, modulo `1000000`, padded to 6 digits. `fingerprint` is the SHA-256 of the certificate the respective side sees or presents.
+
+Example: with `fingerprint` = 32 × `0x11`, `phone_nonce` = 32 × `0x22` and `pc_nonce` = 32 × `0x33`, the code is `153883` and `commit` is `69b36f6ffb974d048cba156ef61357bf1667ca7bfd45a0aa557f72e44d1e6a06`.
+
+Rules:
+
+1. The PC only accepts `PAIR_START` within `120 s` after its user chose *"Pair a New Phone…"*. The first `PAIR_START` uses the window up, whatever its outcome. Someone in the middle sees different fingerprints on each side, cannot influence the code because of the commitment, and therefore gets a single one-in-a-million guess.
+2. The phone MUST NOT retry on its own after receiving a successful `PAIR_CHALLENGE`.
+3. The phone sends `PAIR_DONE {"ok":true}` only after its user confirmed the code **and** `PAIR_RESULT` was successful. The PC stores the phone only after receiving it, and the phone stores the PC only after the PC's `PAIR_DONE`.
+4. The PC stores a SHA-256 hash of `token`, never the token itself.
+5. `device_name` is untrusted. The PC removes control and invisible formatting characters and limits it to 40 characters before showing it.
+
+Refusals carry `"ok":false` and one of these errors: `"pairing_closed"`, `"pairing_declined"`, `"pairing_failed"`, `"unsupported_version"`.
 
 ### `0x01` `HELLO` (Phone → PC)
 
-MUST be the first frame sent after establishing the TCP connection. The PC enforces a handshake timeout of `5000 ms`.
+MUST be the first frame of a normal connection.
 
 ```json
-{"version":1,"device_name":"Galaxy S23","transport":"usb","pin":""}
+{"version":2,"device_name":"Galaxy S23","transport":"usb","device_id":"1ca6222923ad3e29","token":"<64 hex digits>"}
 ```
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `version` | `integer` | Yes | Protocol version; MUST be `1` |
+| `version` | `integer` | Yes | Protocol version; MUST be `2` |
 | `device_name` | `string` | Yes | Human-readable phone name (`Settings.Global.DEVICE_NAME`, falling back to `Build.MANUFACTURER + " " + Build.MODEL`) |
 | `transport` | `string` | Yes | `"usb"` or `"wifi"` |
-| `pin` | `string` | No (default `""`) | Pairing PIN; empty string `""` when no PIN is configured |
+| `device_id` | `string` | Yes | Received in `PAIR_RESULT` |
+| `token` | `string` | Yes | Received in `PAIR_RESULT` |
 
 ### `0x02` `HELLO_ACK` (PC → Phone)
 
@@ -116,33 +165,28 @@ Success:
 {"ok":true,"host_name":"WORKSTATION","error":null,"caps_lock":false,"num_lock":true,"scroll_lock":false}
 ```
 
-PIN mismatch (PC MUST flush and immediately close the socket):
+Rejection (PC MUST flush and immediately close the socket, and MUST NOT disturb an existing session):
 
 ```json
-{"ok":false,"host_name":"WORKSTATION","error":"invalid_pin","caps_lock":false,"num_lock":false,"scroll_lock":false}
-```
-
-Unsupported version (PC MUST flush and immediately close the socket):
-
-```json
-{"ok":false,"host_name":"WORKSTATION","error":"unsupported_version","caps_lock":false,"num_lock":false,"scroll_lock":false}
+{"ok":false,"host_name":"WORKSTATION","error":"not_paired","caps_lock":false,"num_lock":false,"scroll_lock":false}
 ```
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `ok` | `boolean` | `true` if handshake succeeded, `false` if rejected |
 | `host_name` | `string` | Windows PC hostname |
-| `error` | `string \| null` | `null` on success; `"invalid_pin"` or `"unsupported_version"` on rejection |
+| `error` | `string \| null` | `null` on success; `"not_paired"` or `"unsupported_version"` on rejection |
 | `caps_lock` | `boolean` | Current Windows Caps Lock state |
 | `num_lock` | `boolean` | Current Windows Num Lock state |
 | `scroll_lock` | `boolean` | Current Windows Scroll Lock state |
 
-### `0x04` `PING` / `0x05` `PONG` (Bidirectional Liveness)
+### `0x04` `PING` / `0x05` `PONG` (Liveness)
 
 - Payload: exact `8` bytes (`u64` big-endian Unix millisecond timestamp).
-- **Heartbeat cadence:** `1000 ms`.
+- **Cadence:** Only the phone sends `PING`: every `1000 ms` while a key is held or there was input within the last `10 s`, otherwise every `5000 ms`. This lets both radios sleep while nobody is typing.
 - **Echo rule:** Upon receiving `0x04 PING` (`payload_len == 8`), the peer MUST immediately respond with `0x05 PONG` carrying the exact same 8 bytes.
-- **Dead-peer timeout:** If no frame of any kind is received from the peer for `3500 ms`, the connection MUST be deemed dead and closed immediately (and on PC, all held keys MUST be auto-released).
+- **Dead phone:** The PC closes the connection and releases all held keys if no frame of any kind arrives for `3500 ms` while a key is held, or for `12000 ms` otherwise.
+- **Dead PC:** The phone closes the connection if a `PING` stays unanswered for `3500 ms`; it may notice this only when the next `PING` is due.
 
 ### `0x06` `CONTROL` (Bidirectional)
 
@@ -191,7 +235,7 @@ The Windows receiver MUST normalize modifier shorthand aliases (`"ctrl"` → `"l
 4. **MANDATORY Auto-Release Invariant (`release_all`):**
    - On ANY of the following events, the Windows receiver MUST immediately emit `KEYUP` for every key in `active_held_keys` (non-modifier keys first, then modifier keys) and clear `active_held_keys`:
      - Receiving `0x06 CONTROL` `{"cmd":"release_all"}`
-     - TCP disconnect, EOF, socket error, invalid frame length, or `3500 ms` dead-peer timeout
+     - TCP disconnect, EOF, socket error, invalid frame length, or dead-peer timeout (`3500 ms` while keys are held)
      - Active session superseding (new `HELLO` replacing an older connection)
      - Manual *"Release Stuck Keys"* tray menu action or Windows receiver shutdown
 5. **Lock-Key Sync:** After injecting `caps_lock`, `num_lock`, or `scroll_lock`, the PC checks Windows lock state and sends `0x13 LOCK_STATE` if changed.
@@ -378,4 +422,4 @@ UTF-8 JSON:
 | `num_lock` | `boolean` | `(GetKeyState(VK_NUMLOCK) & 1) != 0` |
 | `scroll_lock` | `boolean` | `(GetKeyState(VK_SCROLL) & 1) != 0` |
 
-- Initial state is returned in `0x02 HELLO_ACK` AND emitted as `0x13 LOCK_STATE` on connect and whenever any of the three lock states changes (including changes triggered from a physical keyboard connected to the PC, via lightweight polling at ~250–500 ms while a session is active).
+- Initial state is returned in `0x02 HELLO_ACK` AND emitted as `0x13 LOCK_STATE` on connect and whenever any of the three lock states changes (including changes triggered from a physical keyboard connected to the PC, via polling once per second while a session is active).

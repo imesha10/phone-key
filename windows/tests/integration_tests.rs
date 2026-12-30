@@ -1,19 +1,23 @@
 use phone_key_windows::adb::parse_adb_usb_devices;
-use phone_key_windows::config::{load_or_create_at, Config, ConfigStore};
+use phone_key_windows::config::{load_or_create_at, Config};
 use phone_key_windows::icon::{render_keyboard_icon_bgra, TrayIconState};
 use phone_key_windows::injector::{InputEngine, KeyOp, MockInputBackend, RecordedEvent};
 use phone_key_windows::keymap::{is_modifier, lookup_key, normalize_key_id, ALL_CANONICAL_KEYS};
-use phone_key_windows::protocol::{
-    encode_frame, handle_udp_discover, read_frame, write_frame, write_json_frame, ControlPayload,
-    FrameReadError, HelloAckPayload, HelloPayload, KeyEventPayload, LockStatePayload, MacroPayload,
-    OfferPacket, ProtocolError, TextInputPayload, FRAME_CONTROL, FRAME_HELLO, FRAME_HELLO_ACK,
-    FRAME_KEY_EVENT, FRAME_LOCK_STATE, FRAME_MACRO, FRAME_PING, FRAME_PONG, FRAME_TEXT_INPUT,
-    MAX_PAYLOAD_LEN, PROTOCOL_MAGIC,
+use phone_key_windows::identity::Identity;
+use phone_key_windows::pairing::{
+    clean_device_name, nonce_commitment, verification_code, IssuedCredentials, PairedDevices,
 };
-use phone_key_windows::server::{ConnectionStatus, PhoneKeyServer, ServerOptions};
-use std::io::{Cursor, Read};
-use std::net::{IpAddr, Ipv4Addr, TcpStream, UdpSocket};
-use std::sync::Arc;
+use phone_key_windows::protocol::*;
+use phone_key_windows::server::{Access, ConnectionStatus, PairPrompt, PhoneKeyServer, ServerOptions};
+use phone_key_windows::storage::{from_hex, sha256, to_hex};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+use std::io::{Cursor, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ============================================================================
@@ -103,36 +107,33 @@ fn framing_handles_fragmented_byte_by_byte_stream() {
 #[test]
 fn udp_discover_offer_and_magic_filtering() {
     let discover = br#"{"magic":"PHONE_KEY_V1","type":"discover"}"#;
-    let reply = handle_udp_discover(discover, 55133, "DEV-PC", false).expect("must reply");
-    let offer: OfferPacket = serde_json::from_slice(&reply).unwrap();
-    assert_eq!(offer.magic, PROTOCOL_MAGIC);
-    assert_eq!(offer.msg_type, "offer");
-    assert_eq!(offer.tcp_port, 55133);
-    assert_eq!(offer.host_name, "DEV-PC");
-    assert!(!offer.auth_required);
+    let offer = |pairing| -> OfferPacket {
+        let reply = handle_udp_discover(discover, 55133, "DEV-PC", "ab12", pairing);
+        serde_json::from_slice(&reply.expect("must reply")).unwrap()
+    };
 
-    let reply_auth = handle_udp_discover(discover, 55133, "DEV-PC", true).expect("must reply");
-    let offer_auth: OfferPacket = serde_json::from_slice(&reply_auth).unwrap();
-    assert!(offer_auth.auth_required);
+    let normal = offer(false);
+    assert_eq!(normal.magic, PROTOCOL_MAGIC);
+    assert_eq!(normal.msg_type, "offer");
+    assert_eq!(normal.tcp_port, 55133);
+    assert_eq!(normal.version, 2);
+    assert_eq!(normal.pc_id, "ab12");
+    assert!(normal.auth_required);
+    assert!(!normal.pairing);
+    assert_eq!(normal.host_name, "", "PC name must not be announced to the whole network");
 
-    // Wrong magic (e.g. Phone Mic) MUST be silently ignored
-    assert!(handle_udp_discover(
-        br#"{"magic":"HANDY_PHONE_MIC_V1","type":"discover"}"#,
-        55133,
-        "DEV-PC",
-        false
-    )
-    .is_none());
+    let pairing = offer(true);
+    assert!(pairing.pairing);
+    assert_eq!(pairing.host_name, "DEV-PC");
 
-    // Wrong type or malformed JSON MUST be silently ignored
-    assert!(handle_udp_discover(
+    // Wrong magic (e.g. Phone Mic), wrong type or malformed JSON MUST be silently ignored
+    for bad in [
+        br#"{"magic":"HANDY_PHONE_MIC_V1","type":"discover"}"#.as_slice(),
         br#"{"magic":"PHONE_KEY_V1","type":"offer"}"#,
-        55133,
-        "DEV-PC",
-        false
-    )
-    .is_none());
-    assert!(handle_udp_discover(b"not json", 55133, "DEV-PC", false).is_none());
+        b"not json",
+    ] {
+        assert!(handle_udp_discover(bad, 55133, "DEV-PC", "ab12", true).is_none());
+    }
 }
 
 // ============================================================================
@@ -550,69 +551,217 @@ fn macro_all_ctrl_editing_shortcuts_and_unknown_ignored() {
 }
 
 // ============================================================================
-// 7. Live Loopback Server Integration Tests (UDP, TCP, PIN, Failover, Safety)
+// 7. Live Loopback Server Integration Tests (Encryption, Auth, Failover, Safety)
 // ============================================================================
 
-fn start_test_server(
-    pin: &str,
+struct TestPc {
+    server: PhoneKeyServer<MockInputBackend>,
     backend: MockInputBackend,
-    heartbeat_ms: u64,
-    dead_peer_ms: u64,
-) -> PhoneKeyServer<MockInputBackend> {
-    let cfg = Config {
-        pin: pin.to_string(),
-        tcp_port: 0,
-        udp_port: 0,
-        adb_reverse_enabled: false,
-    };
-    let store = Arc::new(ConfigStore::in_memory(cfg));
-    let opts = ServerOptions {
+    credentials: IssuedCredentials,
+    fingerprint: [u8; 32],
+    prompts: Arc<Mutex<Vec<PairPrompt>>>,
+}
+
+fn test_options() -> ServerOptions {
+    ServerOptions {
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         tcp_port: 0,
         udp_port: 0,
         host_name: "TEST-HOST".to_string(),
-        heartbeat_interval: Duration::from_millis(heartbeat_ms),
-        dead_peer_timeout: Duration::from_millis(dead_peer_ms),
+        held_key_timeout: Duration::from_millis(3500),
+        idle_timeout: Duration::from_secs(12),
+        lock_poll_interval: Duration::from_millis(100),
         handshake_timeout: Duration::from_secs(2),
+        pairing_confirm_timeout: Duration::from_secs(2),
+    }
+}
+
+/// Starts a server that already knows one phone. `accept_pairing` is what the person at the PC
+/// answers when asked about a new one.
+fn start_pc(options: ServerOptions, accept_pairing: bool) -> TestPc {
+    let identity = Identity::ephemeral().unwrap();
+    let fingerprint = *identity.fingerprint();
+    let devices = PairedDevices::in_memory();
+    let credentials = IssuedCredentials::generate().unwrap();
+    devices.add("Galaxy S23", &credentials).unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&prompts);
+    let access = Access {
+        identity,
+        devices,
+        confirm_pairing: Arc::new(move |p: &PairPrompt| {
+            seen.lock().unwrap().push(p.clone());
+            accept_pairing
+        }),
     };
-    PhoneKeyServer::start(opts, store, backend, Arc::new(|| {})).expect("server must start")
+    let backend = MockInputBackend::new();
+    let server = PhoneKeyServer::start(options, access, backend.clone(), Arc::new(|| {}))
+        .expect("server must start");
+    TestPc {
+        server,
+        backend,
+        credentials,
+        fingerprint,
+        prompts,
+    }
+}
+
+type Client = StreamOwned<ClientConnection, TcpStream>;
+
+/// Accepts any certificate; tests compare the fingerprint themselves, as a phone does.
+#[derive(Debug)]
+struct AcceptAny;
+
+impl ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        unreachable!("the server must only speak TLS 1.3")
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &algorithms())
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        algorithms().supported_schemes()
+    }
+}
+
+#[allow(deprecated)]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    provider().signature_verification_algorithms
+}
+
+/// Opens an encrypted connection and returns it with the certificate fingerprint it saw.
+fn connect_tls(addr: SocketAddr) -> (Client, [u8; 32]) {
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    let mut conn =
+        ClientConnection::new(Arc::new(config), ServerName::try_from("phone-key.local").unwrap())
+            .unwrap();
+    let mut sock = TcpStream::connect(addr).expect("tcp connect");
+    sock.set_nodelay(true).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).expect("tls handshake");
+    }
+    let fingerprint = sha256(&[conn.peer_certificates().unwrap()[0].as_ref()]);
+    (StreamOwned::new(conn, sock), fingerprint)
 }
 
 fn connect_hello(
-    addr: std::net::SocketAddr,
-    device: &str,
+    addr: SocketAddr,
     transport: &str,
-    pin: &str,
-) -> (TcpStream, HelloAckPayload) {
-    let mut stream = TcpStream::connect(addr).expect("tcp connect");
-    stream.set_nodelay(true).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    credentials: &IssuedCredentials,
+) -> (Client, HelloAckPayload) {
+    let (mut client, _) = connect_tls(addr);
+    let ack = say_hello(&mut client, PROTOCOL_VERSION, transport, credentials);
+    (client, ack)
+}
 
+fn say_hello(
+    client: &mut Client,
+    version: u32,
+    transport: &str,
+    credentials: &IssuedCredentials,
+) -> HelloAckPayload {
     let hello = HelloPayload {
-        version: 1,
-        device_name: device.to_string(),
+        version,
+        device_name: "Galaxy S23".to_string(),
         transport: transport.to_string(),
-        pin: pin.to_string(),
+        device_id: credentials.device_id.clone(),
+        token: credentials.token.clone(),
     };
-    write_json_frame(&mut stream, FRAME_HELLO, &hello).unwrap();
+    write_json_frame(client, FRAME_HELLO, &hello).unwrap();
+    read_json(client, FRAME_HELLO_ACK)
+}
 
-    let ack_frame = read_frame(&mut stream, Duration::from_secs(2)).expect("must read HELLO_ACK");
-    assert_eq!(ack_frame.frame_type, FRAME_HELLO_ACK);
-    let ack: HelloAckPayload = serde_json::from_slice(&ack_frame.payload).unwrap();
-    (stream, ack)
+fn read_json<T: serde::de::DeserializeOwned>(client: &mut Client, frame_type: u8) -> T {
+    let frame = read_frame(client, Duration::from_secs(2)).expect("must read frame");
+    assert_eq!(frame.frame_type, frame_type);
+    serde_json::from_slice(&frame.payload).unwrap()
+}
+
+fn send_key(client: &mut Client, action: &str, key: &str) {
+    let event = KeyEventPayload {
+        action: action.into(),
+        key: key.into(),
+        modifiers: vec![],
+    };
+    write_json_frame(client, FRAME_KEY_EVENT, &event).unwrap();
+}
+
+fn assert_closed(client: &mut Client) {
+    let closed = read_frame(client, Duration::from_secs(2));
+    assert!(
+        matches!(closed, Err(FrameReadError::Eof) | Err(FrameReadError::Io(_))),
+        "connection must be closed, got {:?}",
+        closed
+    );
+}
+
+fn stranger() -> IssuedCredentials {
+    IssuedCredentials::generate().unwrap()
+}
+
+/// Runs the phone's side of pairing up to the PC's verdict. Returns the code the phone shows.
+fn pair_until_result(client: &mut Client, seen: &[u8; 32]) -> (String, PairResultPayload) {
+    let phone_nonce = [7u8; 32];
+    let start = PairStartPayload {
+        version: PROTOCOL_VERSION,
+        device_name: "New\nPhone".into(),
+        commit: to_hex(&nonce_commitment(&phone_nonce)),
+    };
+    write_json_frame(client, FRAME_PAIR_START, &start).unwrap();
+    let challenge: PairChallengePayload = read_json(client, FRAME_PAIR_CHALLENGE);
+    assert!(challenge.ok, "pairing refused: {:?}", challenge.error);
+    let reveal = PairRevealPayload {
+        nonce: to_hex(&phone_nonce),
+    };
+    write_json_frame(client, FRAME_PAIR_REVEAL, &reveal).unwrap();
+    let code = verification_code(seen, &phone_nonce, &from_hex(&challenge.nonce).unwrap());
+    (code, read_json(client, FRAME_PAIR_RESULT))
 }
 
 #[test]
-fn server_udp_discovery_pin_auth_ping_pong_lock_state_and_disconnect_release() {
-    let backend = MockInputBackend::new();
+fn server_udp_discovery_auth_ping_pong_lock_state_and_disconnect_release() {
+    let TestPc {
+        mut server,
+        backend,
+        credentials,
+        fingerprint,
+        ..
+    } = start_pc(test_options(), false);
     backend.set_lock_state(LockStatePayload {
         caps_lock: true,
         num_lock: true,
         scroll_lock: false,
     });
-    let mut server = start_test_server("2468", backend.clone(), 500, 3500);
 
     // 1. Live UDP discovery test
     let udp_client = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -631,41 +780,25 @@ fn server_udp_discovery_pin_auth_ping_pong_lock_state_and_disconnect_release() {
     assert_eq!(offer.magic, PROTOCOL_MAGIC);
     assert_eq!(offer.type_field_check(), "offer");
     assert_eq!(offer.tcp_port, server.tcp_addr().port());
-    assert_eq!(offer.host_name, "TEST-HOST");
-    assert!(offer.auth_required);
+    assert_eq!(offer.host_name, "");
+    assert_eq!(offer.pc_id, to_hex(&fingerprint[..8]));
 
-    // 2. Wrong PIN rejected cleanly
-    let (mut bad_stream, bad_ack) = connect_hello(server.tcp_addr(), "Intruder", "wifi", "0000");
+    // 2. Unknown phone rejected cleanly
+    let (mut bad_stream, bad_ack) = connect_hello(server.tcp_addr(), "wifi", &stranger());
     assert!(!bad_ack.ok);
-    assert_eq!(bad_ack.error.as_deref(), Some("invalid_pin"));
-    assert!(matches!(
-        read_frame(&mut bad_stream, Duration::from_secs(1)),
-        Err(FrameReadError::Eof) | Err(FrameReadError::Io(_))
-    ));
+    assert_eq!(bad_ack.error.as_deref(), Some(ERROR_NOT_PAIRED));
+    assert_closed(&mut bad_stream);
 
     // 3. Unsupported version rejected cleanly
     {
-        let mut s = TcpStream::connect(server.tcp_addr()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        write_json_frame(
-            &mut s,
-            FRAME_HELLO,
-            &HelloPayload {
-                version: 99,
-                device_name: "FuturePhone".into(),
-                transport: "wifi".into(),
-                pin: "2468".into(),
-            },
-        )
-        .unwrap();
-        let f = read_frame(&mut s, Duration::from_secs(2)).unwrap();
-        let ack: HelloAckPayload = serde_json::from_slice(&f.payload).unwrap();
+        let (mut s, _) = connect_tls(server.tcp_addr());
+        let ack = say_hello(&mut s, 99, "wifi", &credentials);
         assert!(!ack.ok);
-        assert_eq!(ack.error.as_deref(), Some("unsupported_version"));
+        assert_eq!(ack.error.as_deref(), Some(ERROR_UNSUPPORTED_VERSION));
     }
 
-    // 4. Correct PIN connects, returns HELLO_ACK + initial LOCK_STATE
-    let (mut client, ack) = connect_hello(server.tcp_addr(), "Galaxy S23", "wifi", "2468");
+    // 4. Paired phone connects, returns HELLO_ACK + initial LOCK_STATE
+    let (mut client, ack) = connect_hello(server.tcp_addr(), "wifi", &credentials);
     assert!(ack.ok);
     assert_eq!(ack.error, None);
     assert_eq!(ack.host_name, "TEST-HOST");
@@ -765,11 +898,15 @@ fn server_udp_discovery_pin_auth_ping_pong_lock_state_and_disconnect_release() {
 
 #[test]
 fn server_usb_supersedes_wifi_releasing_held_keys_with_zero_dropped_input() {
-    let backend = MockInputBackend::new();
-    let mut server = start_test_server("", backend.clone(), 1000, 3500);
+    let TestPc {
+        mut server,
+        backend,
+        credentials,
+        ..
+    } = start_pc(test_options(), false);
 
     // 1. Connect over Wi-Fi and hold Shift
-    let (mut wifi_client, wifi_ack) = connect_hello(server.tcp_addr(), "Galaxy S23", "wifi", "");
+    let (mut wifi_client, wifi_ack) = connect_hello(server.tcp_addr(), "wifi", &credentials);
     assert!(wifi_ack.ok);
     let _ = read_frame(&mut wifi_client, Duration::from_secs(2)).unwrap(); // initial LOCK_STATE
 
@@ -791,7 +928,7 @@ fn server_usb_supersedes_wifi_releasing_held_keys_with_zero_dropped_input() {
 
     // 2. USB connection arrives and authenticates -> MUST release Wi-Fi's held Shift,
     // close Wi-Fi socket, update status to USB, and accept USB input with zero drops!
-    let (mut usb_client, usb_ack) = connect_hello(server.tcp_addr(), "Galaxy S23", "usb", "");
+    let (mut usb_client, usb_ack) = connect_hello(server.tcp_addr(), "usb", &credentials);
     assert!(usb_ack.ok);
     let _ = read_frame(&mut usb_client, Duration::from_secs(2)).unwrap(); // initial LOCK_STATE
 
@@ -845,11 +982,19 @@ fn server_usb_supersedes_wifi_releasing_held_keys_with_zero_dropped_input() {
 
 #[test]
 fn server_dead_peer_watchdog_releases_held_keys() {
-    let backend = MockInputBackend::new();
-    // Use short timeouts so test finishes fast
-    let mut server = start_test_server("", backend.clone(), 150, 450);
+    // Use a short timeout so the test finishes fast
+    let options = ServerOptions {
+        held_key_timeout: Duration::from_millis(400),
+        ..test_options()
+    };
+    let TestPc {
+        mut server,
+        backend,
+        credentials,
+        ..
+    } = start_pc(options, false);
 
-    let (mut client, ack) = connect_hello(server.tcp_addr(), "Galaxy S23", "usb", "");
+    let (mut client, ack) = connect_hello(server.tcp_addr(), "usb", &credentials);
     assert!(ack.ok);
     let _ = read_frame(&mut client, Duration::from_secs(1)).unwrap();
 
@@ -880,18 +1025,22 @@ fn server_dead_peer_watchdog_releases_held_keys() {
 
 #[test]
 fn server_wire_macro_release_all_oversized_and_failed_auth_preserves_session() {
-    let backend = MockInputBackend::new();
-    let mut server = start_test_server("7777", backend.clone(), 1000, 3500);
+    let TestPc {
+        mut server,
+        backend,
+        credentials,
+        ..
+    } = start_pc(test_options(), false);
 
     // 1. Establish valid session
-    let (mut client, ack) = connect_hello(server.tcp_addr(), "Galaxy S23", "usb", "7777");
+    let (mut client, ack) = connect_hello(server.tcp_addr(), "usb", &credentials);
     assert!(ack.ok);
     let _ = read_frame(&mut client, Duration::from_secs(2)).unwrap(); // initial LOCK_STATE
 
-    // 2. Unauthorized intruder with wrong PIN MUST NOT disrupt active session!
-    let (_bad_stream, bad_ack) = connect_hello(server.tcp_addr(), "BadPhone", "wifi", "0000");
+    // 2. Unauthorized intruder MUST NOT disrupt active session!
+    let (_bad_stream, bad_ack) = connect_hello(server.tcp_addr(), "wifi", &stranger());
     assert!(!bad_ack.ok);
-    assert_eq!(bad_ack.error.as_deref(), Some("invalid_pin"));
+    assert_eq!(bad_ack.error.as_deref(), Some(ERROR_NOT_PAIRED));
 
     // 3. Active session continues working: send MACRO neovim_save over TCP
     write_json_frame(
@@ -964,7 +1113,6 @@ fn server_wire_macro_release_all_oversized_and_failed_auth_preserves_session() {
         Duration::from_secs(2),
     );
 
-    use std::io::Write;
     let mut bad_hdr = vec![FRAME_TEXT_INPUT];
     bad_hdr.extend_from_slice(&((MAX_PAYLOAD_LEN + 1) as u32).to_be_bytes());
     client.write_all(&bad_hdr).unwrap();
@@ -979,54 +1127,325 @@ fn server_wire_macro_release_all_oversized_and_failed_auth_preserves_session() {
 }
 
 #[test]
-fn config_store_hot_reloads_pin_changes_from_disk() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "phone-key-hotreload-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let cfg_path = temp_dir.join("config.json");
-    let store = ConfigStore::from_disk(cfg_path.clone());
-    assert!(!store.auth_required());
-    assert_eq!(store.pin(), "");
+fn silent_phone_is_kept_longer_when_no_key_is_held() {
+    let options = ServerOptions {
+        held_key_timeout: Duration::from_millis(200),
+        idle_timeout: Duration::from_millis(1200),
+        ..test_options()
+    };
+    let pc = start_pc(options, false);
+    let (mut client, ack) = connect_hello(pc.server.tcp_addr(), "wifi", &pc.credentials);
+    assert!(ack.ok);
 
-    // Ensure filesystem mtime ticks forward
-    std::thread::sleep(Duration::from_millis(25));
-    std::fs::write(&cfg_path, r#"{"pin":"4321"}"#).unwrap();
-    assert!(store.auth_required());
-    assert_eq!(store.pin(), "4321");
+    // Well past the held-key limit an idle phone is still connected...
+    std::thread::sleep(Duration::from_millis(700));
+    send_key(&mut client, "tap", "a");
+    let a = lookup_key("a").unwrap();
+    wait_for(|| pc.backend.flatten_ops().contains(&KeyOp::KeyUp(a)), Duration::from_secs(1));
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    // ...but not forever.
+    wait_for(
+        || matches!(pc.server.status(), ConnectionStatus::Waiting { .. }),
+        Duration::from_secs(3),
+    );
+}
+
+#[test]
+fn unencrypted_connections_are_never_acted_on() {
+    let pc = start_pc(test_options(), false);
+
+    // An old (version 1) phone is told to update...
+    let mut old_phone = TcpStream::connect(pc.server.tcp_addr()).unwrap();
+    old_phone.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let v1_hello = br#"{"version":1,"device_name":"Old","transport":"wifi","pin":""}"#;
+    let mut burst = encode_frame(FRAME_HELLO, v1_hello).unwrap();
+    burst.extend(encode_frame(FRAME_TEXT_INPUT, br#"{"text":"calc","enter":true}"#).unwrap());
+    old_phone.write_all(&burst).unwrap();
+    let reply = read_frame(&mut old_phone, Duration::from_secs(2)).unwrap();
+    let ack: HelloAckPayload = serde_json::from_slice(&reply.payload).unwrap();
+    assert!(!ack.ok);
+    assert_eq!(ack.error.as_deref(), Some(ERROR_UNSUPPORTED_VERSION));
+
+    // ...and anything else in the clear is dropped.
+    let mut raw = TcpStream::connect(pc.server.tcp_addr()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = raw.write_all(&encode_frame(FRAME_TEXT_INPUT, br#"{"text":"calc"}"#).unwrap());
+    assert!(!matches!(raw.read(&mut [0u8; 16]), Ok(n) if n > 0));
+
+    assert!(pc.backend.flatten_ops().is_empty());
+}
+
+#[test]
+fn input_sent_without_authenticating_is_ignored() {
+    let pc = start_pc(test_options(), false);
+    let (mut client, _) = connect_tls(pc.server.tcp_addr());
+    let text = TextInputPayload {
+        text: "calc".into(),
+        enter: true,
+        shift_enter: false,
+    };
+    write_json_frame(&mut client, FRAME_TEXT_INPUT, &text).unwrap();
+    assert_closed(&mut client);
+
+    // The right device id with a wrong token is not enough either.
+    let forged = IssuedCredentials {
+        device_id: pc.credentials.device_id.clone(),
+        token: stranger().token,
+    };
+    let (_, ack) = connect_hello(pc.server.tcp_addr(), "wifi", &forged);
+    assert_eq!(ack.error.as_deref(), Some(ERROR_NOT_PAIRED));
+    assert!(pc.backend.flatten_ops().is_empty());
+}
+
+#[test]
+fn pairing_admits_a_phone_after_both_sides_confirm() {
+    let pc = start_pc(test_options(), true);
+    pc.server.open_pairing(Duration::from_secs(5));
+
+    let (mut client, seen) = connect_tls(pc.server.tcp_addr());
+    assert_eq!(seen, pc.fingerprint);
+    let (phone_code, result) = pair_until_result(&mut client, &seen);
+    assert!(result.ok);
+    let credentials = IssuedCredentials {
+        device_id: result.device_id,
+        token: result.token,
+    };
+
+    let prompt = pc.prompts.lock().unwrap()[0].clone();
+    assert_eq!(prompt.code, phone_code, "both screens must show the same code");
+    assert_eq!(prompt.device_name, "NewPhone", "line breaks must not reach the dialog");
+
+    // Not valid until the person at the phone confirmed as well.
+    let (_, early) = connect_hello(pc.server.tcp_addr(), "wifi", &credentials);
+    assert_eq!(early.error.as_deref(), Some(ERROR_NOT_PAIRED));
+
+    write_json_frame(&mut client, FRAME_PAIR_DONE, &PairDonePayload { ok: true }).unwrap();
+    let saved: PairDonePayload = read_json(&mut client, FRAME_PAIR_DONE);
+    assert!(saved.ok);
+    let (_session, ack) = connect_hello(pc.server.tcp_addr(), "wifi", &credentials);
+    assert!(ack.ok);
+
+    // The window admits one attempt only, which is what makes a 6-digit code strong enough.
+    let (mut second, _) = connect_tls(pc.server.tcp_addr());
+    assert_eq!(start_refusal(&mut second), ERROR_PAIRING_CLOSED);
+}
+
+#[test]
+fn pairing_is_refused_when_closed_declined_or_tampered_with() {
+    // Not opened by the user.
+    let pc = start_pc(test_options(), true);
+    let (mut client, _) = connect_tls(pc.server.tcp_addr());
+    assert_eq!(start_refusal(&mut client), ERROR_PAIRING_CLOSED);
+
+    // Opened, but the time is up.
+    pc.server.open_pairing(Duration::ZERO);
+    let (mut client, _) = connect_tls(pc.server.tcp_addr());
+    assert_eq!(start_refusal(&mut client), ERROR_PAIRING_CLOSED);
+
+    // A nonce other than the committed one: someone is trying to steer the code.
+    pc.server.open_pairing(Duration::from_secs(5));
+    let (mut client, _) = connect_tls(pc.server.tcp_addr());
+    let start = PairStartPayload {
+        version: PROTOCOL_VERSION,
+        device_name: "x".into(),
+        commit: to_hex(&nonce_commitment(&[1u8; 32])),
+    };
+    write_json_frame(&mut client, FRAME_PAIR_START, &start).unwrap();
+    let challenge: PairChallengePayload = read_json(&mut client, FRAME_PAIR_CHALLENGE);
+    assert!(challenge.ok);
+    let other = PairRevealPayload {
+        nonce: to_hex(&[2u8; 32]),
+    };
+    write_json_frame(&mut client, FRAME_PAIR_REVEAL, &other).unwrap();
+    let result: PairResultPayload = read_json(&mut client, FRAME_PAIR_RESULT);
+    assert_eq!(result.error.as_deref(), Some(ERROR_PAIRING_FAILED));
+    assert!(pc.prompts.lock().unwrap().is_empty(), "user must not even be asked");
+
+    // Declined on the phone after the PC said yes.
+    pc.server.open_pairing(Duration::from_secs(5));
+    let (mut client, seen) = connect_tls(pc.server.tcp_addr());
+    assert!(pair_until_result(&mut client, &seen).1.ok);
+    write_json_frame(&mut client, FRAME_PAIR_DONE, &PairDonePayload { ok: false }).unwrap();
+    assert_closed(&mut client);
+    assert_eq!(pc.server.paired_device_count(), 1);
+
+    // Declined on the PC.
+    let strict = start_pc(test_options(), false);
+    strict.server.open_pairing(Duration::from_secs(5));
+    let (mut client, seen) = connect_tls(strict.server.tcp_addr());
+    let (_, result) = pair_until_result(&mut client, &seen);
+    assert_eq!(result.error.as_deref(), Some(ERROR_PAIRING_DECLINED));
+    assert!(result.token.is_empty());
+    assert_eq!(strict.server.paired_device_count(), 1);
+}
+
+#[test]
+fn forgetting_phones_disconnects_and_locks_them_out() {
+    let pc = start_pc(test_options(), false);
+    let (mut client, ack) = connect_hello(pc.server.tcp_addr(), "wifi", &pc.credentials);
+    assert!(ack.ok);
+    send_key(&mut client, "down", "shift");
+    let lshift = lookup_key("lshift").unwrap();
+    wait_for(|| pc.backend.flatten_ops().contains(&KeyOp::KeyDown(lshift)), Duration::from_secs(1));
+
+    pc.server.forget_all_devices().unwrap();
+    assert!(pc.backend.flatten_ops().contains(&KeyOp::KeyUp(lshift)));
+    assert!(matches!(pc.server.status(), ConnectionStatus::Waiting { .. }));
+    let (_, ack) = connect_hello(pc.server.tcp_addr(), "wifi", &pc.credentials);
+    assert_eq!(ack.error.as_deref(), Some(ERROR_NOT_PAIRED));
+}
+
+#[test]
+fn unfinished_connections_are_limited_and_cannot_be_kept_alive() {
+    let options = ServerOptions {
+        handshake_timeout: Duration::from_millis(600),
+        ..test_options()
+    };
+    let pc = start_pc(options, false);
+    let addr = pc.server.tcp_addr();
+
+    // Four connections may be half-open per address; the fifth is closed at once.
+    let mut idle: Vec<TcpStream> = (0..4).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    let mut fifth = TcpStream::connect(addr).unwrap();
+    fifth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(!matches!(fifth.read(&mut [0u8; 1]), Ok(n) if n > 0));
+    assert!(started.elapsed() < Duration::from_millis(300));
+
+    // Trickling bytes does not extend the time limit.
+    let mut dripper = idle.pop().unwrap();
+    let _ = dripper.write_all(&[0x16]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dripper.write_all(&[0x03]).is_ok() {
+        assert!(Instant::now() < deadline, "slow connection was never closed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Afterwards real phones get in again.
+    let (_client, ack) = connect_hello(addr, "wifi", &pc.credentials);
+    assert!(ack.ok);
+}
+
+/// Starts pairing and returns the error the PC answers with.
+fn start_refusal(client: &mut Client) -> String {
+    let start = PairStartPayload {
+        version: PROTOCOL_VERSION,
+        device_name: "x".into(),
+        commit: to_hex(&[0u8; 32]),
+    };
+    write_json_frame(client, FRAME_PAIR_START, &start).unwrap();
+    let challenge: PairChallengePayload = read_json(client, FRAME_PAIR_CHALLENGE);
+    assert!(!challenge.ok);
+    challenge.error.unwrap()
 }
 
 // ============================================================================
 // 8. Config, ADB Parser & Tray Icon Tests
 // ============================================================================
 
+/// A fresh directory that is removed again at the end of the test.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("phone-key-test-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn config_auto_create_and_load() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "phone-key-test-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let cfg_path = temp_dir.join("config.json");
+    let dir = TempDir::new();
+    let cfg_path = dir.0.join("config.json");
 
     let cfg = load_or_create_at(&cfg_path);
     assert_eq!(cfg, Config::default());
     assert!(cfg_path.is_file());
 
-    // Update config on disk with a PIN and reload
-    std::fs::write(&cfg_path, r#"{"pin":"9876","tcp_port":55133,"udp_port":55134}"#).unwrap();
-    let reloaded = load_or_create_at(&cfg_path);
-    assert_eq!(reloaded.pin, "9876");
-    assert!(reloaded.adb_reverse_enabled);
+    // A file from version 1 (still containing a PIN) keeps working, with or without a BOM.
+    for prefix in ["", "\u{feff}"] {
+        let text = format!("{prefix}{}", r#"{"pin":"9876","tcp_port":50001}"#);
+        std::fs::write(&cfg_path, text).unwrap();
+        let reloaded = load_or_create_at(&cfg_path);
+        assert_eq!(reloaded.tcp_port, 50001);
+        assert!(reloaded.adb_reverse_enabled);
+    }
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    // A typo falls back to defaults.
+    std::fs::write(&cfg_path, r#"{"tcp_port":50001,}"#).unwrap();
+    assert_eq!(load_or_create_at(&cfg_path), Config::default());
+}
+
+#[test]
+fn identity_survives_restarts_and_is_replaced_only_when_damaged() {
+    let dir = TempDir::new();
+    let path = dir.0.join("identity.json");
+    let first = *Identity::load_or_create(&path).unwrap().fingerprint();
+    assert_eq!(*Identity::load_or_create(&path).unwrap().fingerprint(), first);
+
+    std::fs::write(&path, "{ damaged").unwrap();
+    let replaced = *Identity::load_or_create(&path).unwrap().fingerprint();
+    assert_ne!(replaced, first);
+    assert_eq!(*Identity::load_or_create(&path).unwrap().fingerprint(), replaced);
+}
+
+#[test]
+fn paired_phones_are_stored_hashed_and_a_damaged_list_admits_nobody() {
+    let dir = TempDir::new();
+    let path = dir.0.join("paired-phones.json");
+    let credentials = stranger();
+    let authorized = |devices: &PairedDevices| {
+        devices.is_authorized(&credentials.device_id, &credentials.token)
+    };
+
+    let devices = PairedDevices::load(path.clone());
+    assert!(!authorized(&devices));
+    assert!(!devices.is_authorized("", ""));
+    devices.add("Galaxy S23", &credentials).unwrap();
+
+    let reloaded = PairedDevices::load(path.clone());
+    assert!(authorized(&reloaded));
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(!on_disk.contains(&credentials.token));
+
+    std::fs::write(&path, on_disk.replace('[', "")).unwrap();
+    assert!(!authorized(&PairedDevices::load(path.clone())));
+
+    reloaded.forget_all().unwrap();
+    assert!(!authorized(&reloaded));
+    assert_eq!(PairedDevices::load(path).count(), 0);
+}
+
+#[test]
+fn verification_code_matches_the_published_example_and_depends_on_every_input() {
+    // Same example as in PROTOCOL.md and the Android unit tests.
+    let (fp, phone, pc) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+    let code = verification_code(&fp, &phone, &pc);
+    assert_eq!(code, "153883");
+    assert_eq!(to_hex(&nonce_commitment(&phone)), "69b36f6ffb974d048cba156ef61357bf1667ca7bfd45a0aa557f72e44d1e6a06");
+
+    // A man in the middle has a different certificate, so the codes differ.
+    assert_ne!(verification_code(&[0x12; 32], &phone, &pc), code);
+    assert_ne!(verification_code(&fp, &[0x23; 32], &pc), code);
+    assert_ne!(verification_code(&fp, &phone, &[0x34; 32]), code);
+}
+
+#[test]
+fn device_names_cannot_distort_the_confirmation_dialog() {
+    assert_eq!(clean_device_name("  Galaxy S23 "), "Galaxy S23");
+    assert_eq!(clean_device_name("a\r\nb\tc\u{202e}d\u{200b}"), "abcd");
+    assert_eq!(clean_device_name("\n\n"), "Android phone");
+    assert_eq!(clean_device_name(&"x".repeat(500)).chars().count(), 40);
 }
 
 #[test]
@@ -1075,7 +1494,7 @@ impl OfferExt for OfferPacket {
 }
 
 fn read_until_frame_type(
-    stream: &mut TcpStream,
+    stream: &mut Client,
     expected_type: u8,
     timeout: Duration,
 ) -> phone_key_windows::protocol::RawFrame {

@@ -3,13 +3,11 @@ use crate::protocol::{DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
 
+/// User-editable settings. Nothing here affects who may connect: that is decided only by pairing
+/// (see `pairing.rs`), so a typo in this file can never open the PC to strangers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
-    #[serde(default)]
-    pub pin: String,
     #[serde(default = "default_tcp_port")]
     pub tcp_port: u16,
     #[serde(default = "default_udp_port")]
@@ -33,7 +31,6 @@ fn default_adb_enabled() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            pin: String::new(),
             tcp_port: DEFAULT_TCP_PORT,
             udp_port: DEFAULT_UDP_PORT,
             adb_reverse_enabled: true,
@@ -56,6 +53,14 @@ pub fn config_file_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+pub fn identity_file_path() -> PathBuf {
+    config_dir().join("identity.json")
+}
+
+pub fn paired_devices_file_path() -> PathBuf {
+    config_dir().join("paired-phones.json")
+}
+
 pub fn log_file_path() -> PathBuf {
     config_dir().join("phone-key.log")
 }
@@ -75,7 +80,8 @@ pub fn load_or_create_at(path: &Path) -> Config {
     }
 
     match fs::read_to_string(path) {
-        Ok(content) => match serde_json::from_str::<Config>(&content) {
+        // Some Windows editors save UTF-8 with a byte-order mark, which JSON does not allow.
+        Ok(content) => match serde_json::from_str::<Config>(content.trim_start_matches('\u{feff}')) {
             Ok(cfg) => cfg,
             Err(e) => {
                 logging::warn(format!(
@@ -94,65 +100,5 @@ pub fn load_or_create_at(path: &Path) -> Config {
             ));
             Config::default()
         }
-    }
-}
-
-/// Thread-safe config holder that optionally hot-reloads `config.json` when modified on disk.
-pub struct ConfigStore {
-    path: Option<PathBuf>,
-    state: Mutex<(Config, Option<SystemTime>)>,
-}
-
-impl ConfigStore {
-    pub fn from_disk(path: PathBuf) -> Self {
-        let cfg = load_or_create_at(&path);
-        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        Self {
-            path: Some(path),
-            state: Mutex::new((cfg, mtime)),
-        }
-    }
-
-    pub fn in_memory(config: Config) -> Self {
-        Self {
-            path: None,
-            state: Mutex::new((config, None)),
-        }
-    }
-
-    pub fn current(&self) -> Config {
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-
-        if let Some(ref path) = self.path {
-            if let Ok(meta) = fs::metadata(path) {
-                if let Ok(mtime) = meta.modified() {
-                    if guard.1 != Some(mtime) {
-                        if let Ok(content) = fs::read_to_string(path) {
-                            if let Ok(parsed) = serde_json::from_str::<Config>(&content) {
-                                guard.0 = parsed;
-                                guard.1 = Some(mtime);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        guard.0.clone()
-    }
-
-    pub fn pin(&self) -> String {
-        self.current().pin
-    }
-
-    pub fn auth_required(&self) -> bool {
-        !self.pin().is_empty()
-    }
-
-    pub fn config_path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 }

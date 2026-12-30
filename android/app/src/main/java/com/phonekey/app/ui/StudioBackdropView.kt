@@ -11,12 +11,13 @@ import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
 import androidx.core.graphics.ColorUtils
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.abs
 
 /**
- * Full-screen atmospheric studio backdrop carrying forward the signature
- * Phone Mic visual polish at ultra-low GPU overhead (~10 fps subtle drift).
+ * Full-screen atmospheric studio backdrop.
+ *
+ * It is a still picture and costs nothing while it stands still. Only the short fade between normal
+ * and live typing is animated, and drawing stops as soon as that is done.
  */
 class StudioBackdropView @JvmOverloads constructor(
     context: Context,
@@ -27,10 +28,7 @@ class StudioBackdropView @JvmOverloads constructor(
     private var palette: ThemePalette = ThemePalettes.AURORA
     private var liveTarget = 0f
     private var liveBlend = 0f
-    private var driftPhase = 0f
     private var lastFrameMs = 0L
-    private var animating = false
-    private var windowVisible = true
 
     private val bgPaint = Paint()
     private val orbPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -38,9 +36,7 @@ class StudioBackdropView @JvmOverloads constructor(
     private var cachedBgH = 0
     private var cachedPaletteId = ""
 
-    private val tick = Runnable {
-        if (animating) invalidate()
-    }
+    private val nextFrame = Runnable { invalidate() }
 
     fun setThemePalette(newPalette: ThemePalette) {
         palette = newPalette
@@ -49,51 +45,25 @@ class StudioBackdropView @JvmOverloads constructor(
     }
 
     fun setLiveActive(active: Boolean) {
-        liveTarget = if (active) 1f else 0f
-        ensureAnimating()
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
+        val target = if (active) 1f else 0f
+        if (target == liveTarget) return
+        liveTarget = target
         lastFrameMs = SystemClock.uptimeMillis()
-        ensureAnimating()
+        invalidate()
     }
 
     override fun onDetachedFromWindow() {
-        animating = false
-        removeCallbacks(tick)
+        removeCallbacks(nextFrame)
         super.onDetachedFromWindow()
     }
 
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
-        if (visibility == VISIBLE && windowVisible) {
-            lastFrameMs = SystemClock.uptimeMillis()
-            ensureAnimating()
-        } else {
-            animating = false
-            removeCallbacks(tick)
-        }
-    }
-
-    override fun onWindowVisibilityChanged(visibility: Int) {
-        super.onWindowVisibilityChanged(visibility)
-        windowVisible = (visibility == VISIBLE)
-        if (windowVisible && this.visibility == VISIBLE) {
-            lastFrameMs = SystemClock.uptimeMillis()
-            ensureAnimating()
-        } else {
-            animating = false
-            removeCallbacks(tick)
-        }
-    }
-
-    private fun ensureAnimating() {
-        if (!animating && isAttachedToWindow && windowVisible && visibility == VISIBLE) {
-            animating = true
-            lastFrameMs = SystemClock.uptimeMillis()
-            postInvalidateOnAnimation()
-        }
+    private fun advanceFade() {
+        if (liveBlend == liveTarget) return
+        val now = SystemClock.uptimeMillis()
+        val dt = (now - lastFrameMs).coerceIn(1L, 160L) / 1000f
+        lastFrameMs = now
+        liveBlend += (liveTarget - liveBlend) * (dt * 4.5f).coerceIn(0f, 1f)
+        if (abs(liveTarget - liveBlend) < 0.01f) liveBlend = liveTarget
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -102,13 +72,7 @@ class StudioBackdropView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val now = SystemClock.uptimeMillis()
-        val dt = ((now - lastFrameMs).coerceIn(1L, 160L)) / 1000f
-        lastFrameMs = now
-
-        liveBlend += (liveTarget - liveBlend) * (dt * 4.5f).coerceIn(0f, 1f)
-        driftPhase += dt * (0.24f + liveBlend * 0.22f)
-        if (driftPhase > 10_000f) driftPhase -= 10_000f
+        advanceFade()
 
         if (cachedBgW != width || cachedBgH != height || cachedPaletteId != palette.id) {
             cachedBgW = width
@@ -129,8 +93,8 @@ class StudioBackdropView @JvmOverloads constructor(
         val alphaScale = if (palette.isLight) 0.16f else 0.28f
 
         val color1 = ColorUtils.blendARGB(palette.nebulaPrimary, palette.neovimAccent, liveBlend * 0.45f)
-        val cx1 = w * (0.25f + 0.12f * sin(driftPhase * 0.65f))
-        val cy1 = h * (0.22f + 0.07f * cos(driftPhase * 0.50f))
+        val cx1 = w * 0.25f
+        val cy1 = h * 0.29f
         val r1 = (w * 0.72f).coerceAtLeast(1f)
         val a1 = ((alphaScale + liveBlend * 0.08f) * 255f).toInt().coerceIn(0, 130)
         orbPaint.shader = RadialGradient(
@@ -148,8 +112,8 @@ class StudioBackdropView @JvmOverloads constructor(
         canvas.drawCircle(cx1, cy1, r1, orbPaint)
 
         val color2 = ColorUtils.blendARGB(palette.nebulaSecondary, palette.accentPrimary, liveBlend * 0.4f)
-        val cx2 = w * (0.78f + 0.10f * cos(driftPhase * 0.55f))
-        val cy2 = h * (0.78f + 0.07f * sin(driftPhase * 0.45f))
+        val cx2 = w * 0.88f
+        val cy2 = h * 0.78f
         val r2 = (w * 0.78f).coerceAtLeast(1f)
         val a2 = ((alphaScale * 0.85f + liveBlend * 0.08f) * 255f).toInt().coerceIn(0, 125)
         orbPaint.shader = RadialGradient(
@@ -166,8 +130,14 @@ class StudioBackdropView @JvmOverloads constructor(
         )
         canvas.drawCircle(cx2, cy2, r2, orbPaint)
 
-        if (animating) {
-            postDelayed(tick, 100L)
+        if (liveBlend != liveTarget) {
+            // Never more than one pending frame, however often something else causes a redraw.
+            removeCallbacks(nextFrame)
+            postDelayed(nextFrame, FADE_FRAME_MS)
         }
+    }
+
+    private companion object {
+        const val FADE_FRAME_MS = 33L
     }
 }

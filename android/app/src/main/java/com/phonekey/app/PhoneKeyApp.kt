@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import com.google.android.material.color.DynamicColors
+import com.phonekey.app.prefs.AppPrefs
 
 class PhoneKeyApp : Application() {
 
@@ -11,6 +12,7 @@ class PhoneKeyApp : Application() {
         super.onCreate()
         DynamicColors.applyToActivitiesIfAvailable(this)
         createNotificationChannel()
+        AppPrefs(this).removeLegacyData()
     }
 
     private fun createNotificationChannel() {

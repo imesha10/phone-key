@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind, Read, Write};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+/// Discovery magic. Unchanged since protocol version 1 so that old and new apps can still find
+/// each other and explain that an update is needed.
 pub const PROTOCOL_MAGIC: &str = "PHONE_KEY_V1";
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub const DEFAULT_TCP_PORT: u16 = 55133;
 pub const DEFAULT_UDP_PORT: u16 = 55134;
@@ -12,8 +14,16 @@ pub const MAX_PAYLOAD_LEN: usize = 65536;
 pub const HEADER_LEN: usize = 5;
 
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 5000;
-pub const HEARTBEAT_INTERVAL_MS: u64 = 1000;
-pub const DEAD_PEER_TIMEOUT_MS: u64 = 3500;
+/// How long a silent phone is tolerated while it holds a key down (stuck-key safety).
+pub const HELD_KEY_TIMEOUT_MS: u64 = 3500;
+/// How long a silent phone is tolerated otherwise. Idle phones ping every 5 s.
+pub const IDLE_TIMEOUT_MS: u64 = 12_000;
+/// How often physical Caps/Num/Scroll Lock changes are picked up while a phone is connected.
+pub const LOCK_POLL_INTERVAL_MS: u64 = 1000;
+/// How long the pairing window stays open after "Pair a New Phone".
+pub const PAIRING_WINDOW_MS: u64 = 120_000;
+/// How long either person may take to compare the codes.
+pub const PAIRING_CONFIRM_TIMEOUT_MS: u64 = 120_000;
 
 pub const FRAME_HELLO: u8 = 0x01;
 pub const FRAME_HELLO_ACK: u8 = 0x02;
@@ -24,6 +34,17 @@ pub const FRAME_KEY_EVENT: u8 = 0x10;
 pub const FRAME_TEXT_INPUT: u8 = 0x11;
 pub const FRAME_MACRO: u8 = 0x12;
 pub const FRAME_LOCK_STATE: u8 = 0x13;
+pub const FRAME_PAIR_START: u8 = 0x20;
+pub const FRAME_PAIR_CHALLENGE: u8 = 0x21;
+pub const FRAME_PAIR_REVEAL: u8 = 0x22;
+pub const FRAME_PAIR_RESULT: u8 = 0x23;
+pub const FRAME_PAIR_DONE: u8 = 0x24;
+
+pub const ERROR_UNSUPPORTED_VERSION: &str = "unsupported_version";
+pub const ERROR_NOT_PAIRED: &str = "not_paired";
+pub const ERROR_PAIRING_CLOSED: &str = "pairing_closed";
+pub const ERROR_PAIRING_DECLINED: &str = "pairing_declined";
+pub const ERROR_PAIRING_FAILED: &str = "pairing_failed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFrame {
@@ -127,6 +148,10 @@ fn read_exact_with_deadline<R: Read>(
 ) -> Result<(), FrameReadError> {
     let mut offset = 0;
     while offset < buf.len() {
+        // Checked before every read, so a peer trickling single bytes cannot outlast it.
+        if offset > 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(FrameReadError::Timeout);
+        }
         match reader.read(&mut buf[offset..]) {
             Ok(0) => return Err(FrameReadError::Eof),
             Ok(n) => offset += n,
@@ -205,14 +230,7 @@ pub fn read_frame_before<R: Read>(
     })
 }
 
-pub fn now_unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// Constant-time string comparison for pairing PIN validation.
+/// Constant-time string comparison for credential hashes.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -241,8 +259,16 @@ pub struct OfferPacket {
     #[serde(rename = "type")]
     pub msg_type: String,
     pub tcp_port: u16,
+    /// Empty unless the user is pairing right now, so the PC does not announce its name to
+    /// everyone on the network.
     pub host_name: String,
     pub auth_required: bool,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub pc_id: String,
+    #[serde(default)]
+    pub pairing: bool,
 }
 
 /// Validates an incoming UDP discovery packet and produces the `offer` JSON bytes if valid.
@@ -251,7 +277,8 @@ pub fn handle_udp_discover(
     datagram: &[u8],
     tcp_port: u16,
     host_name: &str,
-    auth_required: bool,
+    pc_id: &str,
+    pairing: bool,
 ) -> Option<Vec<u8>> {
     let pkt: DiscoverPacket = serde_json::from_slice(datagram).ok()?;
     if pkt.magic != PROTOCOL_MAGIC || pkt.msg_type != "discover" {
@@ -261,8 +288,11 @@ pub fn handle_udp_discover(
         magic: PROTOCOL_MAGIC.to_string(),
         msg_type: "offer".to_string(),
         tcp_port,
-        host_name: host_name.to_string(),
-        auth_required,
+        host_name: if pairing { host_name.to_string() } else { String::new() },
+        auth_required: true,
+        version: PROTOCOL_VERSION,
+        pc_id: pc_id.to_string(),
+        pairing,
     };
     serde_json::to_vec(&offer).ok()
 }
@@ -275,7 +305,50 @@ pub struct HelloPayload {
     pub device_name: String,
     pub transport: String,
     #[serde(default)]
-    pub pin: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Phone → PC: starts pairing. `commit` hides the phone's nonce until ours is fixed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairStartPayload {
+    pub version: u32,
+    pub device_name: String,
+    pub commit: String,
+}
+
+/// PC → phone: our nonce, or the reason pairing is refused.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairChallengePayload {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub host_name: String,
+    #[serde(default)]
+    pub nonce: String,
+}
+
+/// Phone → PC: the nonce it committed to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairRevealPayload {
+    pub nonce: String,
+}
+
+/// PC → phone: credentials once the person at the PC confirmed the code.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairResultPayload {
+    pub ok: bool,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Phone → PC once the person at the phone confirmed too, echoed back once the PC stored it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairDonePayload {
+    pub ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

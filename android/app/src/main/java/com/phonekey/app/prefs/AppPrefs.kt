@@ -1,7 +1,7 @@
 package com.phonekey.app.prefs
 
 import android.content.Context
-import com.phonekey.app.protocol.Protocol
+import com.phonekey.app.net.PairedPc
 import com.phonekey.app.ui.ThemePalettes
 import org.json.JSONArray
 
@@ -50,21 +50,34 @@ enum class HapticStrength(val key: String) {
 class AppPrefs(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    var pin: String
-        get() = prefs.getString(KEY_PIN, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_PIN, value.trim()).apply()
+    /** PCs this phone may control, most recently used first. Contains secrets; never log it. */
+    val pairedPcs: List<PairedPc>
+        get() = PairedPc.listFromJson(prefs.getString(KEY_PAIRED_PCS, null))
+
+    /** Adds a newly paired PC, or replaces the entry of one that was paired again. */
+    fun savePairedPc(pc: PairedPc) = synchronized(pairedLock) {
+        storePairedPcs(listOf(pc) + pairedPcs.filter { it.fingerprint != pc.fingerprint })
+    }
+
+    /** Remembers where a PC was last seen, unless it has been forgotten in the meantime. */
+    fun updatePairedPc(pc: PairedPc) = synchronized(pairedLock) {
+        val current = pairedPcs
+        if (current.any { it.deviceId == pc.deviceId } && current.first() != pc) {
+            storePairedPcs(listOf(pc) + current.filter { it.fingerprint != pc.fingerprint })
+        }
+    }
+
+    fun forgetPairedPcs() = synchronized(pairedLock) {
+        prefs.edit().remove(KEY_PAIRED_PCS).apply()
+    }
+
+    private fun storePairedPcs(pcs: List<PairedPc>) {
+        prefs.edit().putString(KEY_PAIRED_PCS, PairedPc.listToJson(pcs)).apply()
+    }
 
     var manualHostIp: String
         get() = prefs.getString(KEY_MANUAL_IP, "") ?: ""
         set(value) = prefs.edit().putString(KEY_MANUAL_IP, value.trim()).apply()
-
-    var lastKnownPcIp: String
-        get() = prefs.getString(KEY_LAST_PC_IP, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_LAST_PC_IP, value.trim()).apply()
-
-    var lastKnownPcPort: Int
-        get() = prefs.getInt(KEY_LAST_PC_PORT, Protocol.DEFAULT_TCP_PORT)
-        set(value) = prefs.edit().putInt(KEY_LAST_PC_PORT, value).apply()
 
     var autoConnect: Boolean
         get() = prefs.getBoolean(KEY_AUTO_CONNECT, true)
@@ -105,42 +118,54 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_HARDWARE_HOLD_MODE, false)
         set(value) = prefs.edit().putBoolean(KEY_HARDWARE_HOLD_MODE, value).apply()
 
+    /**
+     * Whether sent messages survive closing the app. Off by default: they may contain passwords or
+     * private text, so they are normally kept in memory only.
+     */
+    var saveRecentMessages: Boolean
+        get() = prefs.getBoolean(KEY_SAVE_RECENT, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SAVE_RECENT, value).apply()
+            if (value) storeRecentMessages(recentInMemory) else prefs.edit().remove(KEY_RECENT_MESSAGES).apply()
+        }
+
     fun getRecentMessages(): List<String> {
+        if (recentInMemory.isEmpty() && saveRecentMessages) recentInMemory = loadRecentMessages()
+        return recentInMemory
+    }
+
+    fun addRecentMessage(message: String) {
+        if (message.isEmpty()) return
+        val updated = (listOf(message) + getRecentMessages().filter { it != message }).take(MAX_RECENT_MESSAGES)
+        recentInMemory = updated
+        if (saveRecentMessages) storeRecentMessages(updated)
+    }
+
+    fun clearRecentMessages() {
+        recentInMemory = emptyList()
+        prefs.edit().remove(KEY_RECENT_MESSAGES).apply()
+    }
+
+    private fun loadRecentMessages(): List<String> {
         val raw = prefs.getString(KEY_RECENT_MESSAGES, null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val item = arr.optString(i)
-                    if (item.isNotEmpty()) add(item)
-                }
-            }
+            List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    fun addRecentMessage(message: String): List<String> {
-        val trimmed = message
-        if (trimmed.isEmpty()) return getRecentMessages()
-        val updated = mutableListOf(trimmed)
-        for (existing in getRecentMessages()) {
-            if (existing != trimmed && updated.size < MAX_RECENT_MESSAGES) {
-                updated.add(existing)
-            }
-        }
-        saveRecentMessages(updated)
-        return updated
+    private fun storeRecentMessages(items: List<String>) {
+        prefs.edit().putString(KEY_RECENT_MESSAGES, JSONArray(items).toString()).apply()
     }
 
-    fun clearRecentMessages() {
-        prefs.edit().remove(KEY_RECENT_MESSAGES).apply()
-    }
-
-    private fun saveRecentMessages(items: List<String>) {
-        val arr = JSONArray()
-        items.take(MAX_RECENT_MESSAGES).forEach { arr.put(it) }
-        prefs.edit().putString(KEY_RECENT_MESSAGES, arr.toString()).apply()
+    /** Deletes what version 1 stored in the clear: the PIN, PC addresses and sent messages. */
+    fun removeLegacyData() {
+        val edit = prefs.edit()
+        LEGACY_KEYS.filter(prefs::contains).forEach(edit::remove)
+        if (!saveRecentMessages) edit.remove(KEY_RECENT_MESSAGES)
+        edit.apply()
     }
 
     companion object {
@@ -150,10 +175,8 @@ class AppPrefs(context: Context) {
         const val MAX_LONG_PRESS_MS = 500
 
         private const val PREFS_NAME = "phone_key_prefs"
-        private const val KEY_PIN = "pin"
+        private const val KEY_PAIRED_PCS = "paired_pcs"
         private const val KEY_MANUAL_IP = "manual_ip"
-        private const val KEY_LAST_PC_IP = "last_pc_ip"
-        private const val KEY_LAST_PC_PORT = "last_pc_port"
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
         private const val KEY_THEME_ID = "theme_id"
@@ -164,5 +187,12 @@ class AppPrefs(context: Context) {
         private const val KEY_STARTUP_MODE = "startup_mode"
         private const val KEY_HARDWARE_HOLD_MODE = "hardware_hold_mode"
         private const val KEY_RECENT_MESSAGES = "recent_messages"
+        private const val KEY_SAVE_RECENT = "save_recent_messages"
+        private val LEGACY_KEYS = listOf("pin", "last_pc_ip", "last_pc_port")
+
+        private val pairedLock = Any()
+
+        @Volatile
+        private var recentInMemory: List<String> = emptyList()
     }
 }

@@ -11,15 +11,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Exact wire implementation of the Phone Key protocol (`PHONE_KEY_V1`)
- * defined in root `PROTOCOL.md`.
+ * Exact wire implementation of the Phone Key protocol, version 2, defined in root `PROTOCOL.md`.
+ * All TCP frames travel inside TLS 1.3, see `net/SecureChannel.kt`.
  */
 object Protocol {
+    /** Unchanged since version 1 so old and new apps still find each other and can ask for an update. */
     const val DISCOVERY_MAGIC = "PHONE_KEY_V1"
     const val DEFAULT_TCP_PORT = 55133
     const val DEFAULT_UDP_PORT = 55134
 
-    const val PROTOCOL_VERSION = 1
+    const val PROTOCOL_VERSION = 2
     const val MAX_PAYLOAD_LEN = 65_536
 
     const val FRAME_HELLO: Byte = 0x01
@@ -31,6 +32,11 @@ object Protocol {
     const val FRAME_TEXT_INPUT: Byte = 0x11
     const val FRAME_MACRO: Byte = 0x12
     const val FRAME_LOCK_STATE: Byte = 0x13
+    const val FRAME_PAIR_START: Byte = 0x20
+    const val FRAME_PAIR_CHALLENGE: Byte = 0x21
+    const val FRAME_PAIR_REVEAL: Byte = 0x22
+    const val FRAME_PAIR_RESULT: Byte = 0x23
+    const val FRAME_PAIR_DONE: Byte = 0x24
 
     const val TRANSPORT_USB = "usb"
     const val TRANSPORT_WIFI = "wifi"
@@ -42,8 +48,10 @@ object Protocol {
     const val ACTION_UP = "up"
     const val ACTION_TAP = "tap"
 
-    const val ERROR_INVALID_PIN = "invalid_pin"
     const val ERROR_UNSUPPORTED_VERSION = "unsupported_version"
+    const val ERROR_NOT_PAIRED = "not_paired"
+    const val ERROR_PAIRING_CLOSED = "pairing_closed"
+    const val ERROR_PAIRING_DECLINED = "pairing_declined"
 
     object Keys {
         // Letters
@@ -216,7 +224,12 @@ object Protocol {
         val hostAddress: String,
         val tcpPort: Int,
         val hostName: String,
-        val authRequired: Boolean
+        /** 0 for PCs that still run version 1, which cannot encrypt. */
+        val version: Int,
+        /** Start of the PC's certificate fingerprint. Only a hint: the certificate itself is checked. */
+        val pcId: String,
+        /** True while the PC is waiting for a new phone. */
+        val pairing: Boolean
     )
 
     data class LockState(
@@ -248,20 +261,98 @@ object Protocol {
             val tcpPort = json.optInt("tcp_port", DEFAULT_TCP_PORT)
             if (tcpPort !in 1..65535) return null
             val hostName = json.optString("host_name").ifBlank { hostAddress }
-            val authRequired = json.optBoolean("auth_required", false)
-            DiscoveryOffer(hostAddress, tcpPort, hostName, authRequired)
+            DiscoveryOffer(
+                hostAddress = hostAddress,
+                tcpPort = tcpPort,
+                hostName = hostName,
+                version = json.optInt("version", 0),
+                pcId = json.optString("pc_id"),
+                pairing = json.optBoolean("pairing", false)
+            )
         } catch (_: Exception) {
             null
         }
     }
 
-    fun buildHelloPayload(deviceName: String, transport: String, pin: String): ByteArray {
+    fun buildHelloPayload(
+        deviceName: String,
+        transport: String,
+        deviceId: String,
+        token: String
+    ): ByteArray {
         val json = JSONObject()
             .put("version", PROTOCOL_VERSION)
             .put("device_name", deviceName)
             .put("transport", transport)
-            .put("pin", pin)
+            .put("device_id", deviceId)
+            .put("token", token)
         return json.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    data class PairChallenge(
+        val ok: Boolean,
+        val error: String?,
+        val hostName: String,
+        val nonce: ByteArray?
+    )
+
+    data class PairResult(
+        val ok: Boolean,
+        val error: String?,
+        val deviceId: String,
+        val token: String
+    )
+
+    fun buildPairStartPayload(deviceName: String, commitment: ByteArray): ByteArray {
+        return JSONObject()
+            .put("version", PROTOCOL_VERSION)
+            .put("device_name", deviceName)
+            .put("commit", Hex.encode(commitment))
+            .toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun parsePairChallenge(payload: ByteArray): PairChallenge? {
+        return try {
+            val json = JSONObject(String(payload, Charsets.UTF_8))
+            PairChallenge(
+                ok = json.optBoolean("ok", false),
+                error = if (json.isNull("error")) null else json.optString("error"),
+                hostName = json.optString("host_name").ifBlank { "Windows PC" },
+                nonce = Hex.decode(json.optString("nonce"))
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun buildPairRevealPayload(nonce: ByteArray): ByteArray {
+        return JSONObject().put("nonce", Hex.encode(nonce)).toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun parsePairResult(payload: ByteArray): PairResult? {
+        return try {
+            val json = JSONObject(String(payload, Charsets.UTF_8))
+            PairResult(
+                ok = json.optBoolean("ok", false),
+                error = if (json.isNull("error")) null else json.optString("error"),
+                deviceId = json.optString("device_id"),
+                token = json.optString("token")
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun buildPairDonePayload(ok: Boolean): ByteArray {
+        return JSONObject().put("ok", ok).toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun parsePairDone(payload: ByteArray): Boolean {
+        return try {
+            JSONObject(String(payload, Charsets.UTF_8)).optBoolean("ok", false)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun parseHelloAck(payload: ByteArray): HelloAck? {
@@ -361,16 +452,15 @@ object Protocol {
         if (length < 0 || length > MAX_PAYLOAD_LEN) {
             throw IOException("Outgoing frame payload length $length exceeds max $MAX_PAYLOAD_LEN")
         }
-        val header = ByteArray(5)
-        header[0] = frameType
-        header[1] = ((length ushr 24) and 0xFF).toByte()
-        header[2] = ((length ushr 16) and 0xFF).toByte()
-        header[3] = ((length ushr 8) and 0xFF).toByte()
-        header[4] = (length and 0xFF).toByte()
-        out.write(header)
-        if (length > 0) {
-            out.write(payload, offset, length)
-        }
+        // Header and payload go out in one write: one TLS record, one packet, one radio wake-up.
+        val frame = ByteArray(5 + length)
+        frame[0] = frameType
+        frame[1] = ((length ushr 24) and 0xFF).toByte()
+        frame[2] = ((length ushr 16) and 0xFF).toByte()
+        frame[3] = ((length ushr 8) and 0xFF).toByte()
+        frame[4] = (length and 0xFF).toByte()
+        payload.copyInto(frame, 5, offset, offset + length)
+        out.write(frame)
         out.flush()
     }
 

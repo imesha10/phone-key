@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
-use phone_key_windows::config::{log_file_path, Config, ConfigStore};
+use phone_key_windows::config::log_file_path;
+use phone_key_windows::identity::Identity;
 use phone_key_windows::injector::MockInputBackend;
 use phone_key_windows::logging;
+use phone_key_windows::pairing::PairedDevices;
 use phone_key_windows::protocol::{DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
-use phone_key_windows::server::{detect_host_name, PhoneKeyServer, ServerOptions};
+use phone_key_windows::server::{detect_host_name, Access, PairPrompt, PhoneKeyServer, ServerOptions};
 use phone_key_windows::tray;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -15,7 +17,7 @@ fn run_headless_test(args: &[String]) -> Result<(), String> {
     let mut bind_ip: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut tcp_port: u16 = DEFAULT_TCP_PORT;
     let mut udp_port: u16 = DEFAULT_UDP_PORT;
-    let mut pin = String::new();
+    let mut pairing_open = false;
     let mut host_name = detect_host_name();
 
     let mut i = 0;
@@ -39,9 +41,9 @@ fn run_headless_test(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("Invalid --udp-port: {}", e))?;
                 i += 2;
             }
-            "--pin" if i + 1 < args.len() => {
-                pin = args[i + 1].clone();
-                i += 2;
+            "--pair" => {
+                pairing_open = true;
+                i += 1;
             }
             "--host-name" if i + 1 < args.len() => {
                 host_name = args[i + 1].clone();
@@ -55,32 +57,35 @@ fn run_headless_test(args: &[String]) -> Result<(), String> {
 
     logging::init_logger(None, true);
 
-    let cfg = Config {
-        pin: pin.clone(),
-        tcp_port,
-        udp_port,
-        adb_reverse_enabled: false,
-    };
-    let config_store = Arc::new(ConfigStore::in_memory(cfg));
-    let backend = MockInputBackend::new();
-
     let options = ServerOptions {
         bind_ip,
-        tcp_port,
-        udp_port,
         host_name,
-        heartbeat_interval: Duration::from_millis(1000),
-        dead_peer_timeout: Duration::from_millis(3500),
-        handshake_timeout: Duration::from_millis(5000),
+        ..ServerOptions::production(tcp_port, udp_port)
+    };
+    // Nothing is persisted and input goes to a mock, so this mode can confirm codes by itself.
+    let access = Access {
+        identity: Identity::ephemeral()?,
+        devices: PairedDevices::in_memory(),
+        confirm_pairing: Arc::new(|prompt: &PairPrompt| {
+            println!(
+                "{}",
+                serde_json::json!({"pairing_code": prompt.code, "device_name": prompt.device_name})
+            );
+            true
+        }),
     };
 
     let mut server = PhoneKeyServer::start(
         options,
-        config_store,
-        backend,
+        access,
+        MockInputBackend::new(),
         Arc::new(|| {}),
     )
     .map_err(|e| format!("Failed starting headless test server: {}", e))?;
+
+    if pairing_open {
+        server.open_pairing(Duration::from_secs(3600));
+    }
 
     let ready_json = serde_json::json!({
         "ready": true,
@@ -88,7 +93,6 @@ fn run_headless_test(args: &[String]) -> Result<(), String> {
         "tcp_port": server.tcp_addr().port(),
         "udp_port": server.udp_addr().port(),
         "host_name": server.host_name(),
-        "auth_required": !pin.is_empty(),
     });
     let mut stdout = io::stdout();
     let _ = writeln!(stdout, "{}", ready_json);
