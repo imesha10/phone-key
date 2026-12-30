@@ -31,7 +31,7 @@
             android:paddingTop="8dp"
             android:paddingBottom="6dp">
 
-            <!-- Connection Status Pill (USB / Wi-Fi / Searching / PIN Error + Caps dot) -->
+            <!-- Connection Status Pill (USB / Wi-Fi / Searching / Not Paired + Caps dot) -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardStatusPill"
                 android:layout_width="0dp"

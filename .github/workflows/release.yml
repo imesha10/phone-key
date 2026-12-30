@@ -355,7 +355,9 @@ jobs:
           NOTES_HEADER="$(cat <<EOF
           ## Phone Key ${TAG}
 
-          Standalone zero-driver Android keyboard companion for Windows (USB \`adb reverse\` + LAN Wi-Fi, protocol \`PHONE_KEY_V1\`).
+          Standalone zero-driver Android keyboard companion for Windows (USB \`adb reverse\` + LAN Wi-Fi, encrypted and paired).
+
+          **Coming from version 1.x?** Update the phone and the PC together, then pair them once: right-click the tray icon, choose "Pair a New Phone...", and tap "Pair with PC" on the phone.
 
           ### Assets
           - **Android (Android 12+):** \`phone-key-android-v${VERSION}.apk\` (signed release APK — installs cleanly over previous versions)
